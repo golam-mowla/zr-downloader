@@ -155,3 +155,13 @@
   - Created dedicated `firefox-extension/` directory with Firefox MV2 `manifest.json` (`browser_specific_settings.gecko`, automatic `<all_urls>` & `127.0.0.1` permissions, `browser_action`, persistent background script, `web_accessible_resources` for `yt-main-world.js`).
   - Added cross-browser `chrome.action || chrome.browserAction` badge handling and `chrome.scripting` guard in `background.js`, plus MV2 main-world script injection in `content.js`.
   - Built packaged `firefox-extension/zr-downloader-firefox.xpi` bundle ready for Firefox installation.
+
+
+## Windows Long Unicode Filename / `[Errno 22] Invalid argument` Fix (v1.2.49)
+- **Root Cause (`media.rs`, `downloader.rs`)**:
+  - When `custom_filename` exceeded Windows `MAX_PATH` (260 chars) with long social media captions (e.g. Facebook Reels with non-ASCII Bangla titles + `.jpg`/`.temp.mp4` sidecars), `media.rs` did not truncate `sanitized` stems, causing `yt-dlp.exe` to fail with `OSError: [Errno 22] Invalid argument`.
+  - Additionally, `yt-dlp.exe` ran with `PYTHONIOENCODING=utf-8` without `PYTHONUTF8=1`.
+- **Fix**:
+  - Added `downloader::truncate_stem_for_folder()` and applied it to all `out_tmpl` and clip `target_filename` paths in `media.rs` so total path length stays safely below Windows `MAX_PATH` (<= 235 chars including folder and suffixes).
+  - Passed `--trim-filenames 130` to `yt-dlp` and added `PYTHONUTF8=1` in `make_command_from_path()`.
+  - Normalized `document.title` in `browser-extension` / `firefox-extension` (`resolveSocialPostTarget`) to strip Facebook view/reaction prefixes and cap length at 100 chars.

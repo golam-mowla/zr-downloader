@@ -399,7 +399,7 @@ pub fn sanitize_filename(name: &str) -> String {
     let replaced: String = name
         .chars()
         .map(|c| match c {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\u{FFFD}' => '_',
             c if (c as u32) < 32 => '_',
             c => c,
         })
@@ -437,6 +437,34 @@ pub fn sanitize_filename(name: &str) -> String {
     }
 
     out
+}
+
+/// Sanitizes and bounds a filename stem so `save_folder + stem + reserved_suffix` never exceeds Windows MAX_PATH (260 chars).
+pub fn truncate_stem_for_folder(save_folder: &str, stem: &str, reserved_suffix_chars: usize) -> String {
+    let clean = sanitize_filename(stem);
+    let clean_stem = if clean == "download.bin" && !stem.trim().eq_ignore_ascii_case("download.bin") {
+        "Online Media".to_string()
+    } else {
+        clean
+    };
+    let folder_len = save_folder.trim_end_matches(&['/', '\\'][..]).chars().count() + 1;
+    let max_stem = 235usize
+        .saturating_sub(folder_len + reserved_suffix_chars)
+        .clamp(24, 130);
+    if clean_stem.chars().count() <= max_stem {
+        return clean_stem;
+    }
+    let truncated = clean_stem
+        .chars()
+        .take(max_stem)
+        .collect::<String>()
+        .trim_end_matches(|c: char| c == '.' || c == ' ')
+        .to_string();
+    if truncated.is_empty() {
+        "Online Media".to_string()
+    } else {
+        truncated
+    }
 }
 
 pub async fn probe_url(client: &reqwest::Client, url: &str) -> Result<UrlMetadata, String> {
@@ -1919,6 +1947,13 @@ mod tests {
         let cleaned = sanitize_filename(&long);
         assert_eq!(cleaned.chars().count(), 200);
         assert!(cleaned.ends_with(".zip"));
+
+        let bangla_title = "20K views \u{00b7} 1.5K reactions | \u{099c}\u{0997}\u{09ce} \u{09ac}\u{09bf}\u{0995}\u{09cd}\u{0996}\u{09be}\u{09a4} - ".repeat(8);
+        let folder = r"C:\Users\GM desktop\Downloads";
+        let truncated = truncate_stem_for_folder(folder, &bangla_title, 20);
+        let full_len = folder.chars().count() + 1 + truncated.chars().count() + 20;
+        assert!(full_len <= 240);
+        assert!(!truncated.contains('|'));
     }
 
     #[test]

@@ -789,6 +789,7 @@ pub fn bootstrap_deno_in_background(app: AppHandle) {
 fn make_command_from_path(resolved: &str) -> Command {
     let mut cmd = Command::new(resolved);
     cmd.env("PATH", get_augmented_path());
+    cmd.env("PYTHONUTF8", "1");
     cmd.env("PYTHONIOENCODING", "utf-8");
     cmd.env("PYTHONUNBUFFERED", "1");
 
@@ -3083,10 +3084,12 @@ pub fn launch_media_worker(app: AppHandle, task_id: String) {
                 } else {
                     trimmed
                 };
-                let sanitized: String = name_without_ext.chars().map(|c| match c {
-                    '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-                    _ => c,
-                }).collect();
+                let reserve = if options.include_media_id { 36 } else { 20 } + suffix_tag.chars().count();
+                let sanitized = crate::downloader::truncate_stem_for_folder(
+                    &options.save_folder,
+                    name_without_ext,
+                    reserve,
+                );
                 if options.include_media_id {
                     format!(
                         "{}/{}{} [%(id)s].%(ext)s",
@@ -3244,6 +3247,7 @@ pub fn launch_media_worker(app: AppHandle, task_id: String) {
                 cmd.args([
                     "-o", effective_out_tmpl,
                     "--windows-filenames",
+                    "--trim-filenames", "130",
                     "--no-playlist",
                     "--no-check-certificates",
                     "--retries", "10",
@@ -3277,6 +3281,7 @@ pub fn launch_media_worker(app: AppHandle, task_id: String) {
                 cmd.args([
                     "-o", effective_out_tmpl,
                     "--windows-filenames",
+                    "--trim-filenames", "130",
                     "--no-playlist",
                     "--no-check-certificates",
                     "--concurrent-fragments", "8",
@@ -4612,7 +4617,11 @@ pub fn launch_media_worker(app: AppHandle, task_id: String) {
                     } else {
                         trimmed
                     };
-                    let sanitized = crate::downloader::sanitize_filename(name_without_ext);
+                    let sanitized = crate::downloader::truncate_stem_for_folder(
+                        &options.save_folder,
+                        name_without_ext,
+                        if options.include_media_id { 36 } else { 20 } + suffix_tag.chars().count(),
+                    );
                     clip_state.target_filename = if options.include_media_id {
                         format!("{}{} [%(id)s].{}", sanitized, suffix_tag, media_ext)
                     } else {
@@ -4621,7 +4630,11 @@ pub fn launch_media_worker(app: AppHandle, task_id: String) {
                 } else if let Some(ref real_name) = existing_real_filename {
                     let base = strip_media_extension_for_stem(real_name);
                     if !base.is_empty() && !base.eq_ignore_ascii_case("Online Media") {
-                        let sanitized = crate::downloader::sanitize_filename(&base);
+                        let sanitized = crate::downloader::truncate_stem_for_folder(
+                            &options.save_folder,
+                            &base,
+                            20 + suffix_tag.chars().count(),
+                        );
                         clip_state.target_filename = if sanitized.contains("[Clip ") {
                             format!("{}.{}", sanitized, media_ext)
                         } else {
