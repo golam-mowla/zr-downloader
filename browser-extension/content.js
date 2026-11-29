@@ -558,13 +558,17 @@
         : element?.querySelector?.("video") || closestAcrossShadow(element, "video")) ||
       currentTargetVideo;
 
-    const cleanTitle = document.title
+    let cleanTitle = document.title
       .replace(/ - Kick$/, "")
       .replace(/ \| Instagram$/, "")
       .replace(/ \/ X$/, "")
       .replace(/ \| Facebook$/, "")
       .replace(/ \| TikTok$/, "")
+      .replace(/^\d+(?:[.,]\d+)?[KMB]?\s+views\s*·\s*\d+(?:[.,]\d+)?[KMB]?\s+reactions?\s*\|\s*/i, "")
       .trim();
+    if (cleanTitle.length > 100) {
+      cleanTitle = cleanTitle.slice(0, 100).trim();
+    }
 
     return {
       url: fallbackPostUrl || window.location.href,
