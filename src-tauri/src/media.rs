@@ -5639,22 +5639,29 @@ fn extract_wanted_exes_from_zip(
 #[cfg(target_os = "windows")]
 async fn install_engine(app: AppHandle, tool: &str) -> Result<String, String> {
     let lower = tool.to_lowercase();
-    let (label, url, files): (&str, &str, Vec<&'static str>) = if lower.contains("deno") {
+    let (label, urls, files): (&str, Vec<&'static str>, Vec<&'static str>) = if lower.contains("deno") {
         (
             "Deno",
-            "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip",
+            vec!["https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"],
             vec!["deno.exe"],
         )
     } else if lower.contains("aria2") {
         (
             "aria2c",
-            "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip",
+            vec!["https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip"],
             vec!["aria2c.exe"],
         )
     } else {
         (
             "FFmpeg",
-            "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip",
+            // Try releases/latest first; fall back to rolling `latest` tags on yt-dlp/FFmpeg-Builds
+            // and upstream FFmpeg-Builds because newly created autobuild-* tags return HTTP 404
+            // for several minutes while CI is still uploading zip assets.
+            vec![
+                "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip",
+                "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+                "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+            ],
             vec!["ffmpeg.exe", "ffprobe.exe"],
         )
     };
@@ -5673,12 +5680,25 @@ async fn install_engine(app: AppHandle, tool: &str) -> Result<String, String> {
     let res = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
         let _engine_guard = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        let downloaded = rt.block_on(stream_download_to_part(
-            &app_for_task,
-            label,
-            url,
-            &zip_part_for_task,
-        ))?;
+        let mut downloaded_opt: Option<u64> = None;
+        let mut last_err = String::new();
+        for url in &urls {
+            match rt.block_on(stream_download_to_part(
+                &app_for_task,
+                label,
+                url,
+                &zip_part_for_task,
+            )) {
+                Ok(bytes) => {
+                    downloaded_opt = Some(bytes);
+                    break;
+                }
+                Err(err) => {
+                    last_err = err;
+                }
+            }
+        }
+        let downloaded = downloaded_opt.ok_or(last_err)?;
 
         emit_engine_progress(
             &app_for_task,
