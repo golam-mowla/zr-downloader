@@ -15,10 +15,11 @@ import {
   PauseCircle,
   AlertCircle,
   HelpCircle,
+  History,
 } from "lucide-react";
 
 export type CategoryType = "all" | "video" | "images" | "audio" | "docs" | "compressed" | "programs" | "torrents";
-export type StatusFilterType = "all" | "downloading" | "completed" | "paused" | "error";
+export type StatusFilterType = "all" | "downloading" | "completed" | "paused" | "error" | "history";
 
 interface SidebarProps {
   selectedCategory: CategoryType;
@@ -64,9 +65,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const statuses: { id: StatusFilterType; label: string; icon: React.ReactNode }[] = [
     { id: "downloading", label: "Downloading", icon: <Clock className="w-[18px] h-[18px] text-blue-500 flex-shrink-0" /> },
-    { id: "completed", label: "Finished", icon: <CheckCircle2 className="w-[18px] h-[18px] text-emerald-500 flex-shrink-0" /> },
+    { id: "completed", label: "Downloaded", icon: <CheckCircle2 className="w-[18px] h-[18px] text-emerald-500 flex-shrink-0" /> },
     { id: "paused", label: "Paused", icon: <PauseCircle className="w-[18px] h-[18px] text-amber-500 flex-shrink-0" /> },
     { id: "error", label: "Incomplete / Error", icon: <AlertCircle className="w-[18px] h-[18px] text-red-500 flex-shrink-0" /> },
+    { id: "history", label: "History", icon: <History className="w-[18px] h-[18px] text-indigo-500 flex-shrink-0" /> },
   ];
 
   return (

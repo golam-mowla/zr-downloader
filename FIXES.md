@@ -165,3 +165,15 @@
   - Added `downloader::truncate_stem_for_folder()` and applied it to all `out_tmpl` and clip `target_filename` paths in `media.rs` so total path length stays safely below Windows `MAX_PATH` (<= 235 chars including folder and suffixes).
   - Passed `--trim-filenames 130` to `yt-dlp` and added `PYTHONUTF8=1` in `make_command_from_path()`.
   - Normalized `document.title` in `browser-extension` / `firefox-extension` (`resolveSocialPostTarget`) to strip Facebook view/reaction prefixes and cap length at 100 chars.
+
+
+## Engine Updater Race Fix, Active Queue Separation & Download History (v1.2.50)
+- **yt-dlp / Engine Updater Fix (`media.rs`, `PreferencesModal.tsx`)**:
+  - Eliminated race condition where an in-flight `check_tool_updates` call reverted `installedVersion` in `TOOL_UPDATES_CACHE` and UI back to pre-update versions after `update_tool` finished.
+  - Added `force: Option<bool>` to `check_tool_updates` so "Check Updates" bypasses the 10-minute cache; tracked `ENGINE_UPDATE_EPOCH`, cleared `EXE_CACHE` on updates, added GitHub redirect tag lookup (`releases/latest`) and normalized version token comparison (`2026.12.05 == 2026.12.5`).
+  - `PreferencesModal.tsx` now always reads real local binary versions on open, ignores stale `check_tool_updates` responses via sequence counter, and clears cache properly across unmount/reopen.
+  - Added friendly DNS/network offline error message (`getaddrinfo failed` / `Errno 11001`).
+- **Active Queue vs Downloaded & Persistent History (`lib.rs`, `Sidebar.tsx`, `HistoryView.tsx`, `App.tsx`)**:
+  - Added persistent `download_history.json` storage in `app_data_dir` with `get_download_history`, `remove_history_entry`, and `clear_download_history` commands (automatically populated on completion and preserved even when cleaning finished tasks).
+  - Updated `All Downloads` on startup/default view to show active/paused/queued/error queue items while keeping finished downloads organized under **Downloaded** and **History** (`Ctrl+H`).
+  - Added rich **History** panel with total size stats, live search, Open File, Open Folder, Re-download, Copy URL, Remove Entry, and Clear History.

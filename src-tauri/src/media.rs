@@ -26,6 +26,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{command, AppHandle, Emitter, Manager, State};
@@ -34,6 +35,8 @@ use tokio::io::AsyncWriteExt;
 static ENGINE_LOCK: Mutex<()> = Mutex::new(());
 static TOOL_UPDATES_CACHE: Mutex<Option<(Instant, Vec<ToolStatus>)>> = Mutex::new(None);
 static FORMATS_CACHE: Mutex<Option<HashMap<String, (Instant, MediaInfo)>>> = Mutex::new(None);
+static EXE_CACHE: Mutex<Option<HashMap<String, PathBuf>>> = Mutex::new(None);
+static ENGINE_UPDATE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -512,19 +515,26 @@ fn compute_augmented_path() -> String {
     parts.join(sep)
 }
 
+fn clear_exe_cache() {
+    if let Ok(mut guard) = EXE_CACHE.lock() {
+        *guard = None;
+    }
+}
+
 fn find_exe_in_augmented_path(bin_name: &str) -> Option<PathBuf> {
-    static EXE_CACHE: std::sync::OnceLock<Mutex<HashMap<String, PathBuf>>> = std::sync::OnceLock::new();
-    let cache = EXE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(map) = cache.lock() {
-        if let Some(p) = map.get(bin_name) {
-            if p.is_file() {
-                return Some(p.clone());
+    if let Ok(guard) = EXE_CACHE.lock() {
+        if let Some(map) = guard.as_ref() {
+            if let Some(p) = map.get(bin_name) {
+                if p.is_file() {
+                    return Some(p.clone());
+                }
             }
         }
     }
     let found = scan_exe_in_augmented_path(bin_name);
     if let Some(ref p) = found {
-        if let Ok(mut map) = cache.lock() {
+        if let Ok(mut guard) = EXE_CACHE.lock() {
+            let map = guard.get_or_insert_with(HashMap::new);
             map.insert(bin_name.to_string(), p.clone());
         }
     }
@@ -591,14 +601,17 @@ fn replace_from_part(part: &Path, dest: &Path) -> Result<(), String> {
         return Err(format!("Downloaded part file missing: {}", part.display()));
     }
     let mut last_err = None;
-    for attempt in 0..6 {
+    for attempt in 0..8 {
         match fs::rename(part, dest) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 let code = e.raw_os_error();
                 last_err = Some(e);
-                if matches!(code, Some(32) | Some(5)) && attempt < 5 {
-                    std::thread::sleep(Duration::from_millis(250));
+                if attempt == 2 && dest.exists() {
+                    let _ = fs::remove_file(dest);
+                }
+                if matches!(code, Some(32) | Some(5) | Some(183)) && attempt < 7 {
+                    std::thread::sleep(Duration::from_millis(300));
                     continue;
                 }
                 break;
@@ -1590,6 +1603,11 @@ async fn run_ytdlp_inspect_once(
             "Access forbidden (HTTP 403). The stream might be offline, restricted, or expired.".to_string()
         } else if combined_low.contains("404") && combined_low.contains("not found") {
             "Media stream not found (HTTP 404). The stream or video may have ended or been deleted.".to_string()
+        } else if combined_low.contains("getaddrinfo failed")
+            || combined_low.contains("failed to resolve")
+            || combined_low.contains("errno 11001")
+        {
+            "Internet or DNS unavailable (host unreachable) — check your connection and retry.".to_string()
         } else if combined_low.contains("timed out") || combined_low.contains("timeout") {
             "Stream inspection timed out (server did not respond in time).".to_string()
         } else if combined.trim().is_empty() {
@@ -5204,7 +5222,76 @@ fn curl_fetch_json_field(url: &str, json_path: &[&str]) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn curl_fetch_github_latest_redirect_tag(repo: &str) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    let mut cmd = Command::new("curl.exe");
+    #[cfg(not(target_os = "windows"))]
+    let mut cmd = Command::new("curl");
+
+    let url = format!("https://github.com/{}/releases/latest", repo);
+    cmd.args([
+        "-sI",
+        "--max-time",
+        "4",
+        "-H",
+        "User-Agent: ZR-Downloader",
+        &url,
+    ]);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let headers = String::from_utf8_lossy(&out.stdout);
+    for line in headers.lines() {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("location") {
+                if let Some((_, tag)) = value.trim().rsplit_once("/tag/") {
+                    let clean = tag.trim().to_string();
+                    if !clean.is_empty() {
+                        return Some(clean);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn normalize_version_tokens(raw: &str) -> Vec<u32> {
+    let clean = raw
+        .trim()
+        .trim_start_matches("release-")
+        .trim_start_matches(['v', 'V']);
+    clean
+        .split(['.', '-', '+'])
+        .filter_map(|seg| {
+            let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.is_empty() {
+                None
+            } else {
+                digits.parse::<u32>().ok()
+            }
+        })
+        .collect()
+}
+
+fn versions_match(installed: &str, latest: &str) -> bool {
+    let a = installed.trim().trim_start_matches("release-").trim_start_matches(['v', 'V']);
+    let b = latest.trim().trim_start_matches("release-").trim_start_matches(['v', 'V']);
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    let ta = normalize_version_tokens(a);
+    let tb = normalize_version_tokens(b);
+    !ta.is_empty() && ta == tb
+}
+
 fn clear_tool_updates_cache() {
+    ENGINE_UPDATE_EPOCH.fetch_add(1, Ordering::SeqCst);
+    clear_exe_cache();
     if let Ok(mut guard) = TOOL_UPDATES_CACHE.lock() {
         *guard = None;
     }
@@ -5651,76 +5738,95 @@ pub async fn get_installed_tools() -> Result<Vec<ToolStatus>, String> {
 }
 
 #[command]
-pub async fn check_tool_updates() -> Result<Vec<ToolStatus>, String> {
-    if let Ok(cache) = TOOL_UPDATES_CACHE.lock() {
-        if let Some((checked_at, list)) = cache.as_ref() {
-            if checked_at.elapsed() < Duration::from_secs(600) {
-                return Ok(list.clone());
+pub async fn check_tool_updates(force: Option<bool>) -> Result<Vec<ToolStatus>, String> {
+    let force_refresh = force.unwrap_or(false);
+    if !force_refresh {
+        if let Ok(cache) = TOOL_UPDATES_CACHE.lock() {
+            if let Some((checked_at, list)) = cache.as_ref() {
+                if checked_at.elapsed() < Duration::from_secs(600) {
+                    return Ok(list.clone());
+                }
             }
         }
     }
 
+    let start_epoch = ENGINE_UPDATE_EPOCH.load(Ordering::SeqCst);
+
     let list = tauri::async_runtime::spawn_blocking(move || {
         let _ = get_augmented_path();
         std::thread::scope(|s| {
+            let h_yt_remote = s.spawn(|| {
+                curl_fetch_github_latest_redirect_tag("yt-dlp/yt-dlp")
+                    .or_else(|| {
+                        curl_fetch_json_field(
+                            "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest",
+                            &["tag_name"],
+                        )
+                    })
+                    .or_else(|| {
+                        curl_fetch_json_field(
+                            "https://pypi.org/pypi/yt-dlp/json",
+                            &["info", "version"],
+                        )
+                    })
+            });
+            let h_deno_remote = s.spawn(|| {
+                curl_fetch_github_latest_redirect_tag("denoland/deno").or_else(|| {
+                    curl_fetch_json_field(
+                        "https://api.github.com/repos/denoland/deno/releases/latest",
+                        &["tag_name"],
+                    )
+                })
+            });
+            let h_ff_remote = s.spawn(|| {
+                curl_fetch_github_latest_redirect_tag("yt-dlp/FFmpeg-Builds").or_else(|| {
+                    curl_fetch_json_field(
+                        "https://api.github.com/repos/yt-dlp/FFmpeg-Builds/releases/latest",
+                        &["tag_name"],
+                    )
+                })
+            });
+            let h_a2_remote = s.spawn(|| {
+                curl_fetch_github_latest_redirect_tag("aria2/aria2").or_else(|| {
+                    curl_fetch_json_field(
+                        "https://api.github.com/repos/aria2/aria2/releases/latest",
+                        &["tag_name"],
+                    )
+                })
+            });
+
+            let latest_ytdlp_opt = h_yt_remote.join().ok().flatten();
+            let latest_deno_raw = h_deno_remote.join().ok().flatten().unwrap_or_default();
+            let latest_ff_raw = h_ff_remote.join().ok().flatten().unwrap_or_default();
+            let latest_a2_raw = h_a2_remote.join().ok().flatten().unwrap_or_default();
+
+            // Read installed versions AFTER remote fetches so an update finishing mid-flight is never overwritten with stale version
             let h_yt_local = s.spawn(detect_local_ytdlp_version);
             let h_deno_local = s.spawn(detect_local_deno_version);
             let h_ff_local = s.spawn(detect_local_ffmpeg_version);
             let h_a2_local = s.spawn(detect_local_aria2c_version);
-
-            let h_yt_remote = s.spawn(|| {
-                curl_fetch_json_field(
-                    "https://pypi.org/pypi/yt-dlp/json",
-                    &["info", "version"],
-                )
-            });
-            let h_deno_remote = s.spawn(|| {
-                curl_fetch_json_field(
-                    "https://api.github.com/repos/denoland/deno/releases/latest",
-                    &["tag_name"],
-                )
-            });
-            let h_ff_remote = s.spawn(|| {
-                curl_fetch_json_field(
-                    "https://api.github.com/repos/yt-dlp/FFmpeg-Builds/releases/latest",
-                    &["tag_name"],
-                )
-            });
-            let h_a2_remote = s.spawn(|| {
-                curl_fetch_json_field(
-                    "https://api.github.com/repos/aria2/aria2/releases/latest",
-                    &["tag_name"],
-                )
-            });
 
             let ytdlp_ver = h_yt_local.join().unwrap_or_else(|_| "Not Found".to_string());
             let deno_ver = h_deno_local.join().unwrap_or_else(|_| "Not Found".to_string());
             let ffmpeg_ver = h_ff_local.join().unwrap_or_else(|_| "Not Found".to_string());
             let aria2_ver = h_a2_local.join().unwrap_or_else(|_| "Not Found".to_string());
 
-            let latest_ytdlp = h_yt_remote
-                .join()
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| ytdlp_ver.clone());
+            let latest_ytdlp = latest_ytdlp_opt.unwrap_or_else(|| ytdlp_ver.clone());
             let has_ytdlp_update = ytdlp_ver == "Not Found"
                 || (!latest_ytdlp.is_empty()
                     && latest_ytdlp != "Not Found"
-                    && ytdlp_ver != latest_ytdlp);
+                    && !versions_match(&ytdlp_ver, &latest_ytdlp));
 
-            let latest_deno_raw = h_deno_remote.join().ok().flatten().unwrap_or_default();
             let deno_missing = deno_ver == "Not Found";
             let deno_has_update = deno_missing
                 || (!latest_deno_raw.is_empty()
-                    && latest_deno_raw.trim_start_matches('v')
-                        != deno_ver.trim_start_matches('v'));
+                    && !versions_match(&deno_ver, &latest_deno_raw));
             let deno_latest_display = if latest_deno_raw.is_empty() {
                 deno_ver.clone()
             } else {
                 latest_deno_raw
             };
 
-            let latest_ff_raw = h_ff_remote.join().ok().flatten().unwrap_or_default();
             let ffmpeg_missing = ffmpeg_ver == "Not Found";
             let ffmpeg_latest_display = if latest_ff_raw.is_empty()
                 || latest_ff_raw.eq_ignore_ascii_case("latest")
@@ -5730,7 +5836,6 @@ pub async fn check_tool_updates() -> Result<Vec<ToolStatus>, String> {
                 latest_ff_raw
             };
 
-            let latest_a2_raw = h_a2_remote.join().ok().flatten().unwrap_or_default();
             let latest_a2_clean = latest_a2_raw
                 .trim_start_matches("release-")
                 .trim_start_matches('v')
@@ -5738,7 +5843,7 @@ pub async fn check_tool_updates() -> Result<Vec<ToolStatus>, String> {
             let aria2_missing = aria2_ver == "Not Found";
             let aria2_has_update = aria2_missing
                 || (!latest_a2_clean.is_empty()
-                    && latest_a2_clean != aria2_ver.trim_start_matches('v'));
+                    && !versions_match(&aria2_ver, &latest_a2_clean));
             let aria2_latest_display = if latest_a2_clean.is_empty() {
                 aria2_ver.clone()
             } else {
@@ -5776,8 +5881,10 @@ pub async fn check_tool_updates() -> Result<Vec<ToolStatus>, String> {
     .await
     .map_err(|e| format!("Check error: {}", e))?;
 
-    if let Ok(mut cache) = TOOL_UPDATES_CACHE.lock() {
-        *cache = Some((Instant::now(), list.clone()));
+    if ENGINE_UPDATE_EPOCH.load(Ordering::SeqCst) == start_epoch {
+        if let Ok(mut cache) = TOOL_UPDATES_CACHE.lock() {
+            *cache = Some((Instant::now(), list.clone()));
+        }
     }
 
     Ok(list)
@@ -6695,5 +6802,14 @@ mod clip_chunk_tests {
             content,
             "file 'piece 1.mp4'\nfile 'C:/Videos/Rock '\\''n'\\'' Roll/piece '\\''2'\\''.mp4'\n"
         );
+    }
+
+    #[test]
+    fn engine_version_matching_normalizes_zeros_and_prefixes() {
+        assert!(versions_match("2026.12.12", "2026.12.12"));
+        assert!(versions_match("2026.12.05", "2026.12.5"));
+        assert!(versions_match("v2.9.9", "2.9.9"));
+        assert!(versions_match("1.37.0", "release-1.37.0"));
+        assert!(!versions_match("2026.10.26", "2026.12.12"));
     }
 }

@@ -23,7 +23,8 @@ import { DownloadStatusDialog } from "./components/DownloadStatusDialog";
 import { TorrentDetailsDrawer } from "./components/TorrentDetailsDrawer";
 import { ContextMenu } from "./components/ContextMenu";
 import { RelinkModal } from "./components/RelinkModal";
-import { DownloadTask, AppSettings, getIsResumable } from "./types";
+import { HistoryView } from "./components/HistoryView";
+import { DownloadTask, AppSettings, HistoryEntry, getIsResumable } from "./types";
 import { extractUrlsFromText } from "./lib/batchUrls";
 
 function cleanDownloadUrl(url: string): string {
@@ -49,6 +50,7 @@ function cleanDownloadUrl(url: string): string {
 export const App: React.FC = () => {
   // State
   const [tasks, setTasks] = useState<DownloadTask[]>([]);
+  const [historyEntries, setHistoryEntries] = useState<HistoryEntry[]>([]);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [selectedTorrentId, setSelectedTorrentId] = useState<string | null>(null);
   const [selectedCategory, setSelectedCategory] = useState<CategoryType>("all");
@@ -283,13 +285,23 @@ export const App: React.FC = () => {
         const initialTasks = await invoke<DownloadTask[]>("get_all_downloads");
         if (Array.isArray(initialTasks)) {
           setTasks(initialTasks);
-          if (initialTasks.length > 0 && !selectedTaskId) {
-            setSelectedTaskId(initialTasks[0].id);
+          const firstActive = initialTasks.find(
+            (t) => t.status !== "completed" && t.status !== "completed_with_warning"
+          );
+          if (firstActive && !selectedTaskId) {
+            setSelectedTaskId(firstActive.id);
           }
         }
       } catch (err) {
         console.error("Failed to load downloads:", err);
       }
+
+      try {
+        const hist = await invoke<HistoryEntry[]>("get_download_history");
+        if (Array.isArray(hist)) {
+          setHistoryEntries(hist);
+        }
+      } catch {}
 
       try {
         const androidBridge = (window as any).GMAndroidBridge;
@@ -1659,6 +1671,14 @@ export const App: React.FC = () => {
         return;
       }
 
+      // Ctrl/Cmd + H -> open History
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "h") {
+        e.preventDefault();
+        setSelectedCategory("all");
+        setSelectedStatus("history");
+        return;
+      }
+
       const task: DownloadTask | null = ctx.task;
       if (!task || e.ctrlKey || e.metaKey || e.altKey) return;
 
@@ -1688,9 +1708,57 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  // Sync history list whenever backend emits history-updated
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    listen("zr://history-updated", () => {
+      invoke<HistoryEntry[]>("get_download_history")
+        .then((hist) => {
+          if (Array.isArray(hist)) setHistoryEntries(hist);
+        })
+        .catch(() => {});
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  const handleRemoveHistoryEntry = async (id: string) => {
+    try {
+      const next = await invoke<HistoryEntry[]>("remove_history_entry", { id });
+      if (Array.isArray(next)) setHistoryEntries(next);
+    } catch {
+      setHistoryEntries((prev) => prev.filter((e) => e.id !== id));
+    }
+  };
+
+  const handleClearHistory = async () => {
+    try {
+      await invoke("clear_download_history");
+      setHistoryEntries([]);
+    } catch (e) {
+      console.error("Failed to clear history:", e);
+    }
+  };
+
+  const handleRedownloadFromHistory = (url: string, filename: string) => {
+    setModalInitialUrl(url);
+    setModalInitialFilename(filename);
+    setModalBatchText("");
+    setIsAddModalOpen(true);
+  };
+
+  const isCompletedStatus = (st?: string) =>
+    st === "completed" || st === "completed_with_warning";
+
   const categoryCounts = useMemo(() => {
+    const activeQueueCount = tasks.filter((t) => !isCompletedStatus(t.status)).length;
     const counts: Record<CategoryType, number> = {
-      all: tasks.length,
+      all: activeQueueCount,
       torrents: 0,
       compressed: 0,
       docs: 0,
@@ -1701,7 +1769,7 @@ export const App: React.FC = () => {
     };
     tasks.forEach((t) => {
       const cat = (t.category || "docs").toLowerCase() as CategoryType;
-      if (counts[cat] !== undefined) counts[cat]++;
+      if (cat !== "all" && counts[cat] !== undefined) counts[cat]++;
     });
     return counts;
   }, [tasks]);
@@ -1709,21 +1777,22 @@ export const App: React.FC = () => {
   // Status counts
   const statusCounts = useMemo(() => {
     const counts: Record<StatusFilterType, number> = {
-      all: tasks.length,
+      all: tasks.filter((t) => !isCompletedStatus(t.status)).length,
       downloading: 0,
       completed: 0,
       paused: 0,
       error: 0,
+      history: historyEntries.length,
     };
     tasks.forEach((t) => {
       const st =
-        t.status === "completed_with_warning"
+        isCompletedStatus(t.status)
           ? "completed"
           : (t.status as StatusFilterType);
-      if (counts[st] !== undefined) counts[st]++;
+      if (st !== "all" && st !== "history" && counts[st] !== undefined) counts[st]++;
     });
     return counts;
-  }, [tasks]);
+  }, [tasks, historyEntries]);
 
   // Overall speed and active count
   const { totalSpeedFormatted, activeCount } = useMemo(() => {
@@ -1752,17 +1821,21 @@ export const App: React.FC = () => {
 
   // Filtered tasks
   const filteredTasks = useMemo(() => {
+    if (selectedStatus === "history") return [];
     return tasks.filter((t) => {
       if (selectedCategory !== "all") {
         const cat = (t.category || "").toLowerCase();
         if (cat !== selectedCategory) return false;
       }
-      if (selectedStatus !== "all") {
-        if (selectedStatus === "completed") {
-          if (t.status !== "completed" && t.status !== "completed_with_warning") return false;
-        } else if (t.status !== selectedStatus) {
+      if (selectedStatus === "all") {
+        // Keep All Downloads clean by moving already-downloaded files to Downloaded & History
+        if (selectedCategory === "all" && isCompletedStatus(t.status)) {
           return false;
         }
+      } else if (selectedStatus === "completed") {
+        if (!isCompletedStatus(t.status)) return false;
+      } else if (t.status !== selectedStatus) {
+        return false;
       }
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
@@ -1903,7 +1976,18 @@ export const App: React.FC = () => {
 
         {/* Main Content Area */}
         <main className="flex-1 overflow-y-auto p-3 sm:p-5 space-y-4">
-          {filteredTasks.length === 0 ? (
+          {selectedStatus === "history" ? (
+            <HistoryView
+              entries={historyEntries}
+              searchQuery={searchQuery}
+              onOpenFile={handleOpenFile}
+              onOpenFolder={handleOpenFolder}
+              onRedownload={handleRedownloadFromHistory}
+              onCopyUrl={handleCopyLink}
+              onRemoveEntry={handleRemoveHistoryEntry}
+              onClearHistory={handleClearHistory}
+            />
+          ) : filteredTasks.length === 0 ? (
             /* Empty State */
             <div className="h-[65vh] flex flex-col items-center justify-center text-center p-8 space-y-4">
               <div className="w-20 h-20 rounded-2xl overflow-hidden flex items-center justify-center shadow-lg border border-white/20 bg-[#D40203]">
@@ -1916,13 +2000,16 @@ export const App: React.FC = () => {
 
               <div className="max-w-md space-y-2">
                 <h2 className="text-xl font-bold text-zr-primary">
-                  ZR Downloader
+                  {selectedStatus === "all" && selectedCategory === "all" && statusCounts.completed > 0
+                    ? "All Downloads Finished!"
+                    : "ZR Downloader"}
                 </h2>
                 <p className="text-[13px] leading-relaxed text-zr-secondary">
-                  Ultra-fast multi-threaded download acceleration, media stream grabber and BitTorrent client.
-                  Paste any download link above or use the browser extension to intercept downloads.
+                  {selectedStatus === "all" && selectedCategory === "all" && statusCounts.completed > 0
+                    ? `No active queue right now. Your ${statusCounts.completed} completed download${statusCounts.completed === 1 ? " is" : "s are"} organized under Downloaded and History.`
+                    : "Ultra-fast multi-threaded download acceleration, media stream grabber and BitTorrent client. Paste any download link above or use the browser extension to intercept downloads."}
                 </p>
-                <div className="pt-2">
+                <div className="pt-2 flex flex-wrap items-center justify-center gap-2.5">
                   <button
                     onClick={() => {
                       setModalInitialUrl("");
@@ -1934,6 +2021,22 @@ export const App: React.FC = () => {
                     <Plus className="w-4 h-4" />
                     <span>Add New Download</span>
                   </button>
+                  {statusCounts.completed > 0 && selectedStatus !== "completed" && (
+                    <button
+                      onClick={() => setSelectedStatus("completed")}
+                      className="px-4 py-2.5 rounded-xl border border-zr bg-zr-surface hover:bg-zr-tableHead text-zr-primary font-semibold text-[13px] transition-colors"
+                    >
+                      Downloaded ({statusCounts.completed})
+                    </button>
+                  )}
+                  {historyEntries.length > 0 && (
+                    <button
+                      onClick={() => setSelectedStatus("history")}
+                      className="px-4 py-2.5 rounded-xl border border-zr bg-zr-surface hover:bg-zr-tableHead text-zr-primary font-semibold text-[13px] transition-colors"
+                    >
+                      History ({historyEntries.length})
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
