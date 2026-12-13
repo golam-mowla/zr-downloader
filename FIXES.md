@@ -177,3 +177,10 @@
   - Added persistent `download_history.json` storage in `app_data_dir` with `get_download_history`, `remove_history_entry`, and `clear_download_history` commands (automatically populated on completion and preserved even when cleaning finished tasks).
   - Updated `All Downloads` on startup/default view to show active/paused/queued/error queue items while keeping finished downloads organized under **Downloaded** and **History** (`Ctrl+H`).
   - Added rich **History** panel with total size stats, live search, Open File, Open Folder, Re-download, Copy URL, Remove Entry, and Clear History.
+
+
+## FFmpeg Updater HTTP 404 Fallback Fix (v1.2.51)
+- **Root Cause (`media.rs`)**:
+  - `install_engine` only tried `https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip`. Daily `autobuild-*` tags become the `latest` GitHub release while CI is still uploading zip assets (~5–10 minutes), causing HTTP 404 Not Found during that window.
+- **Fix (`install_engine`)**:
+  - Added ordered mirror fallback URLs: tries `yt-dlp/FFmpeg-Builds/releases/latest/download/...` first, then falls back automatically to the completed rolling `latest` tag (`yt-dlp/FFmpeg-Builds/releases/download/latest/...`) and upstream (`FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/...`).
