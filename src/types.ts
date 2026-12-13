@@ -362,6 +362,17 @@ export interface ToolVersionInfo {
   stage?: string;
 }
 
+export interface HistoryEntry {
+  id: string;
+  url: string;
+  filename: string;
+  savePath: string;
+  totalBytes: number;
+  category: string;
+  status: string;
+  completedAt: string;
+}
+
 export interface TorrentFileItem {
   index: number;
   path: string;

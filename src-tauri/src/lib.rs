@@ -41,7 +41,152 @@ struct PersistedTask {
     is_media: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryEntry {
+    pub id: String,
+    pub url: String,
+    pub filename: String,
+    pub save_path: String,
+    pub total_bytes: u64,
+    pub category: String,
+    pub status: String,
+    pub completed_at: String,
+}
+
 static LAST_SAVED_TASKS_JSON: std::sync::OnceLock<Mutex<String>> = std::sync::OnceLock::new();
+static HISTORY_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+
+fn history_file_path(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|dir| dir.join("download_history.json"))
+}
+
+fn read_history_file_from_path(path: &Path) -> Vec<HistoryEntry> {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<HistoryEntry>>(&content).unwrap_or_default()
+}
+
+fn write_history_file_atomic(path: &Path, entries: &[HistoryEntry]) {
+    let Ok(json) = serde_json::to_string_pretty(entries) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json.as_bytes()).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::copy(&tmp, path);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn upsert_history_entries(existing: &mut Vec<HistoryEntry>, tasks: &[&DownloadTask]) -> bool {
+    let mut changed = false;
+    for t in tasks {
+        if !matches!(t.status.as_str(), "completed" | "completed_with_warning") {
+            continue;
+        }
+        let resolved_size = if t.total_bytes > 0 {
+            t.total_bytes
+        } else {
+            t.downloaded_bytes
+        };
+        if let Some(pos) = existing.iter().position(|e| e.id == t.id) {
+            let cur = &mut existing[pos];
+            if cur.filename != t.filename
+                || cur.save_path != t.save_path
+                || cur.total_bytes != resolved_size
+                || cur.status != t.status
+            {
+                cur.filename = t.filename.clone();
+                cur.save_path = t.save_path.clone();
+                cur.total_bytes = resolved_size;
+                cur.status = t.status.clone();
+                changed = true;
+            }
+        } else {
+            existing.insert(
+                0,
+                HistoryEntry {
+                    id: t.id.clone(),
+                    url: t.url.clone(),
+                    filename: t.filename.clone(),
+                    save_path: t.save_path.clone(),
+                    total_bytes: resolved_size,
+                    category: t.category.clone(),
+                    status: t.status.clone(),
+                    completed_at: chrono::Utc::now().to_rfc3339(),
+                },
+            );
+            changed = true;
+        }
+    }
+    if existing.len() > 500 {
+        existing.truncate(500);
+        changed = true;
+    }
+    changed
+}
+
+fn record_completed_history(app: &AppHandle, tasks: &[&DownloadTask]) {
+    if !tasks
+        .iter()
+        .any(|t| matches!(t.status.as_str(), "completed" | "completed_with_warning"))
+    {
+        return;
+    }
+    let Some(path) = history_file_path(app) else {
+        return;
+    };
+    let lock = HISTORY_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut entries = read_history_file_from_path(&path);
+    if upsert_history_entries(&mut entries, tasks) {
+        write_history_file_atomic(&path, &entries);
+        let _ = app.emit("zr://history-updated", ());
+    }
+}
+
+#[command]
+async fn get_download_history(app: AppHandle) -> Result<Vec<HistoryEntry>, String> {
+    let Some(path) = history_file_path(&app) else {
+        return Ok(Vec::new());
+    };
+    let lock = HISTORY_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(read_history_file_from_path(&path))
+}
+
+#[command]
+async fn remove_history_entry(app: AppHandle, id: String) -> Result<Vec<HistoryEntry>, String> {
+    let Some(path) = history_file_path(&app) else {
+        return Ok(Vec::new());
+    };
+    let lock = HISTORY_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut entries = read_history_file_from_path(&path);
+    entries.retain(|e| e.id != id);
+    write_history_file_atomic(&path, &entries);
+    Ok(entries)
+}
+
+#[command]
+async fn clear_download_history(app: AppHandle) -> Result<(), String> {
+    let Some(path) = history_file_path(&app) else {
+        return Ok(());
+    };
+    let lock = HISTORY_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    write_history_file_atomic(&path, &[]);
+    Ok(())
+}
 
 fn tasks_file_path(app: &AppHandle) -> Option<PathBuf> {
     app.path()
@@ -123,6 +268,8 @@ pub async fn save_all_tasks(app: &AppHandle) {
 
     let mut list: Vec<PersistedTask> = merged.into_values().collect();
     list.sort_by(|a, b| b.task.created_at.cmp(&a.task.created_at));
+    let task_refs: Vec<&DownloadTask> = list.iter().map(|p| &p.task).collect();
+    record_completed_history(app, &task_refs);
     write_persisted_tasks_if_changed(app, &list);
 }
 
@@ -2599,6 +2746,8 @@ pub fn run() {
             // Load persisted download tasks from tasks.json BEFORE the UI loads
             {
                 let mut persisted = read_persisted_tasks_file(app.handle());
+                let seed_refs: Vec<&DownloadTask> = persisted.iter().map(|p| &p.task).collect();
+                record_completed_history(app.handle(), &seed_refs);
                 // Migrate legacy queue_order == 0 so drag reordering & priority queue stay consistent
                 let needs_order_seed = persisted.iter().all(|p| p.task.queue_order == 0);
                 if needs_order_seed {
@@ -2828,6 +2977,9 @@ pub fn run() {
             remove_http_download,
             get_all_downloads,
             get_default_download_dir,
+            get_download_history,
+            remove_history_entry,
+            clear_download_history,
             // Media Downloader Commands
             media::fetch_media_info,
             media::start_download,
@@ -2871,7 +3023,10 @@ pub fn run() {
 
 #[cfg(test)]
 mod bridge_tests {
-    use super::{extract_bridge_token, extract_header_value, is_ping_request, parse_open_query};
+    use super::{
+        extract_bridge_token, extract_header_value, is_ping_request, parse_open_query,
+        upsert_history_entries, DownloadTask, HistoryEntry,
+    };
 
     #[test]
     fn test_extract_bridge_token_header_and_query() {
@@ -2930,5 +3085,35 @@ mod bridge_tests {
         assert_eq!(parsed["filename"], "file.zip");
         assert_eq!(parsed["cookies"], "session=abc123; user=test");
         assert_eq!(parsed["userAgent"], "Mozilla/5.0 TestBrowser");
+    }
+
+    #[test]
+    fn test_upsert_history_entries_records_only_completed_once() {
+        let mut history: Vec<HistoryEntry> = Vec::new();
+        let active = DownloadTask {
+            id: "t-active".to_string(),
+            url: "https://example.com/a.zip".to_string(),
+            filename: "a.zip".to_string(),
+            save_path: "C:\\Downloads".to_string(),
+            total_bytes: 1000,
+            downloaded_bytes: 500,
+            status: "downloading".to_string(),
+            ..Default::default()
+        };
+        let done = DownloadTask {
+            id: "t-done".to_string(),
+            url: "https://example.com/b.mp4".to_string(),
+            filename: "b.mp4".to_string(),
+            save_path: "C:\\Downloads\\b.mp4".to_string(),
+            total_bytes: 2048,
+            downloaded_bytes: 2048,
+            status: "completed".to_string(),
+            ..Default::default()
+        };
+        assert!(upsert_history_entries(&mut history, &[&active, &done]));
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, "t-done");
+        assert_eq!(history[0].total_bytes, 2048);
+        assert!(!upsert_history_entries(&mut history, &[&done]));
     }
 }

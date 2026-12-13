@@ -32,6 +32,7 @@ import { AppUpdatePanel, useAppUpdate } from "./AppUpdatePanel";
 const TOOLS_CACHE_TTL_MS = 10 * 60 * 1000;
 let lastChecked = 0;
 let cachedTools: ToolVersionInfo[] = [];
+let toolsCheckSeq = 0;
 
 interface EngineProgressPayload {
   tool: string;
@@ -276,6 +277,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
           return next;
         });
       } else if (p.stage === "done") {
+        toolsCheckSeq++;
         lastChecked = 0;
         if (p.message) {
           setToolMessage({ ok: true, text: p.message });
@@ -289,7 +291,9 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                 const isTarget = matchesToolName(item.name, p.tool);
                 return {
                   ...item,
-                  latestVersion: old?.latestVersion || item.latestVersion,
+                  latestVersion: isTarget
+                    ? item.installedVersion || old?.latestVersion || item.latestVersion
+                    : old?.latestVersion || item.latestVersion,
                   hasUpdate: isTarget ? false : Boolean(old?.hasUpdate),
                   isUpdating: false,
                   stage: isTarget ? "done" : old?.stage,
@@ -330,8 +334,9 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
         existing?.stage === "extracting";
       return {
         ...item,
+        installedVersion: active && existing?.installedVersion ? existing.installedVersion : item.installedVersion,
         latestVersion: item.latestVersion || existing?.latestVersion || "",
-        hasUpdate: item.hasUpdate ?? existing?.hasUpdate ?? false,
+        hasUpdate: active ? existing?.hasUpdate ?? false : item.hasUpdate ?? existing?.hasUpdate ?? false,
         isUpdating: active ? existing?.isUpdating : false,
         progress: active ? existing?.progress : undefined,
         downloadedBytes: active ? existing?.downloadedBytes : undefined,
@@ -345,23 +350,27 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
 
   const loadToolsInfo = async (force = false) => {
     const now = Date.now();
-    if (!force && cachedTools.length > 0 && now - lastChecked < TOOLS_CACHE_TTL_MS) {
-      setTools((prev) => (prev.length > 0 ? prev : cachedTools));
-      return;
-    }
+    const mySeq = ++toolsCheckSeq;
 
     try {
       setCheckingTools(true);
+      // Always read real local binary versions so updates are reflected immediately
       const localRes = await invoke<ToolVersionInfo[]>("get_installed_tools");
-      if (Array.isArray(localRes)) {
+      if (mySeq === toolsCheckSeq && Array.isArray(localRes)) {
         setTools((prev) => {
-          const merged = mergeToolUpdates(prev, localRes);
+          const base = prev.length > 0 ? prev : cachedTools;
+          const merged = mergeToolUpdates(base, localRes);
           cachedTools = merged;
           return merged;
         });
       }
 
-      const remoteRes = await invoke<ToolVersionInfo[]>("check_tool_updates");
+      if (!force && cachedTools.length > 0 && now - lastChecked < TOOLS_CACHE_TTL_MS) {
+        return;
+      }
+
+      const remoteRes = await invoke<ToolVersionInfo[]>("check_tool_updates", { force });
+      if (mySeq !== toolsCheckSeq) return;
       if (Array.isArray(remoteRes)) {
         lastChecked = Date.now();
         setTools((prev) => {
@@ -379,6 +388,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
 
   const handleUpdateTool = async (name: string) => {
     try {
+      toolsCheckSeq++;
       setToolErrors((prev) => {
         const next = { ...prev };
         for (const key of Object.keys(next)) {
@@ -403,6 +413,7 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
       );
       setToolMessage(null);
       const msg = await invoke<string>("update_tool", { toolName: name, name });
+      toolsCheckSeq++;
       lastChecked = 0;
       setToolMessage({ ok: true, text: String(msg || `${name} is up to date`) });
       const fresh = await invoke<ToolVersionInfo[]>("get_installed_tools").catch(() => null);
@@ -410,7 +421,13 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
         setTools((prev) => {
           const merged = mergeToolUpdates(prev, fresh).map((item) =>
             matchesToolName(item.name, name)
-              ? { ...item, isUpdating: false, hasUpdate: false, stage: "done" }
+              ? {
+                  ...item,
+                  latestVersion: item.installedVersion || item.latestVersion,
+                  isUpdating: false,
+                  hasUpdate: false,
+                  stage: "done",
+                }
               : item
           );
           cachedTools = merged;
