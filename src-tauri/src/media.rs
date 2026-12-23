@@ -596,27 +596,67 @@ fn ensure_ffmpeg_available() -> Option<PathBuf> {
     None
 }
 
+fn cleanup_old_engine_backups() {
+    #[cfg(target_os = "windows")]
+    if let Ok(local) = env::var("LOCALAPPDATA") {
+        let bin_dir = PathBuf::from(&local).join("ZR Downloader").join("bin");
+        if let Ok(entries) = fs::read_dir(&bin_dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if name.contains(".old") {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn replace_from_part(part: &Path, dest: &Path) -> Result<(), String> {
     if !part.exists() {
         return Err(format!("Downloaded part file missing: {}", part.display()));
     }
     let mut last_err = None;
-    for attempt in 0..8 {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let backup_old = PathBuf::from(format!("{}.old.{}", dest.display(), stamp));
+
+    for attempt in 0..12 {
         match fs::rename(part, dest) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                if backup_old.exists() {
+                    let _ = fs::remove_file(&backup_old);
+                }
+                return Ok(());
+            }
             Err(e) => {
                 let code = e.raw_os_error();
                 last_err = Some(e);
-                if attempt == 2 && dest.exists() {
-                    let _ = fs::remove_file(dest);
+                // On Windows, a running or AV-locked dest cannot be deleted directly (os error 5),
+                // but NTFS lets us rename dest aside to *.old.<ts> so the new binary takes its place.
+                if dest.exists() && !backup_old.exists() {
+                    if fs::rename(dest, &backup_old).is_ok() {
+                        if fs::rename(part, dest).is_ok() {
+                            let _ = fs::remove_file(&backup_old);
+                            return Ok(());
+                        }
+                    } else if attempt >= 3 {
+                        let _ = fs::remove_file(dest);
+                    }
                 }
-                if matches!(code, Some(32) | Some(5) | Some(183)) && attempt < 7 {
-                    std::thread::sleep(Duration::from_millis(300));
+                if matches!(code, Some(32) | Some(5) | Some(183)) && attempt < 11 {
+                    std::thread::sleep(Duration::from_millis(400));
                     continue;
                 }
                 break;
             }
         }
+    }
+    // Restore original binary if we moved it aside and finalizing still failed
+    if !dest.exists() && backup_old.exists() {
+        let _ = fs::rename(&backup_old, dest);
     }
     let _ = fs::remove_file(part);
     Err(format!(
@@ -2432,6 +2472,146 @@ pub fn has_partial_data(save_folder: &str, stem: &str) -> bool {
     false
 }
 
+/// Total partial media bytes on disk for `stem` (ignores tiny `.ytdl` state and `.temp.*` merge files).
+fn measure_partial_bytes(save_folder: &str, stem: &str) -> u64 {
+    if strip_media_extension_for_stem(stem).len() < 3 {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(save_folder) else {
+        return 0;
+    };
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let low = name.to_lowercase();
+        if low.ends_with(".ytdl") || low.contains(".temp.") {
+            continue;
+        }
+        if is_partial_media_filename(&low) && name_matches_stem(&low, stem) {
+            if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+/// Computes stable HLS/fragmented progress from real fragment counts and actual bytes on disk,
+/// preventing yt-dlp's `--continue` byte double-counting and bitrate spikes from inflating size/percent.
+fn compute_hls_fragment_progress(
+    frag_idx: u64,
+    frag_count: u64,
+    disk_bytes: u64,
+    fallback_est_total: u64,
+) -> (f64, u64, u64) {
+    let raw_pct = if frag_count > 0 && frag_idx > 0 {
+        ((frag_idx as f64 / frag_count as f64) * 100.0).clamp(0.0, 99.0)
+    } else if disk_bytes > 0 {
+        0.5
+    } else {
+        0.0
+    };
+    let est_total = if frag_count > 0 && frag_idx >= 5 && disk_bytes > 0 {
+        let frac = (frag_idx as f64 / frag_count as f64).max(0.001);
+        ((disk_bytes as f64) / frac).round() as u64
+    } else if fallback_est_total > 0 {
+        fallback_est_total.max(disk_bytes)
+    } else {
+        0
+    };
+    (raw_pct, disk_bytes, est_total)
+}
+
+/// Parses `[ZR_META] %(duration)s | %(protocol)s | %(filesize)s | %(filesize_approx)s | %(title)s`.
+fn parse_zr_meta_line(line: &str) -> Option<(Option<f64>, String, Option<u64>, String)> {
+    let idx = line.find("[ZR_META]")?;
+    let payload = line[idx + 9..].trim();
+    let mut parts = payload.splitn(5, '|').map(|s| s.trim());
+    let dur_str = parts.next()?;
+    let proto = parts.next().unwrap_or("").to_lowercase();
+    let fs_exact = parts.next().unwrap_or("").parse::<f64>().ok().filter(|&v| v > 0.0).map(|v| v as u64);
+    let fs_approx = parts.next().unwrap_or("").parse::<f64>().ok().filter(|&v| v > 0.0).map(|v| v as u64);
+    let title = parts.next().unwrap_or("").to_string();
+    let duration = dur_str.parse::<f64>().ok().filter(|&v| v > 0.0 && v.is_finite());
+    Some((duration, proto, fs_exact.or(fs_approx), title))
+}
+
+fn find_local_ffprobe() -> Option<PathBuf> {
+    if let Some(ff) = ensure_ffmpeg_available() {
+        if let Some(parent) = ff.parent() {
+            let exe_name = if cfg!(target_os = "windows") { "ffprobe.exe" } else { "ffprobe" };
+            let candidate = parent.join(exe_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    find_exe_in_augmented_path("ffprobe")
+}
+
+/// Reads actual container duration (in seconds) of a saved media file via ffprobe or ffmpeg.
+fn probe_media_duration(path: &Path) -> Option<f64> {
+    if !path.is_file() {
+        return None;
+    }
+    if let Some(ffprobe) = find_local_ffprobe() {
+        let mut cmd = make_command_from_path(&ffprobe.to_string_lossy());
+        cmd.args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ]);
+        cmd.arg(path);
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout);
+                if let Ok(sec) = s.trim().parse::<f64>() {
+                    if sec > 0.0 && sec.is_finite() {
+                        return Some(sec);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ffmpeg) = ensure_ffmpeg_available() {
+        let mut cmd = make_command_from_path(&ffmpeg.to_string_lossy());
+        cmd.arg("-hide_banner").arg("-i").arg(path);
+        if let Ok(out) = cmd.output() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            for line in stderr.lines() {
+                if let Some(sec) = parse_ffmpeg_duration(line) {
+                    return Some(sec);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// True when a full (non-clipped) file is significantly shorter than its expected duration.
+fn is_media_truncated(expected_dur: f64, actual_dur: f64) -> bool {
+    expected_dur >= 30.0 && actual_dur > 1.0 && actual_dur < expected_dur * 0.85
+}
+
+fn diags_indicate_skipped_fragments(diags: &[String]) -> bool {
+    diags.iter().any(|l| {
+        let low = l.to_lowercase();
+        low.contains("skipping fragment")
+            || low.contains("did not get any data blocks")
+            || (low.contains("fragment") && low.contains("unavailable"))
+            || low.contains("empty file")
+    })
+}
+
 /// Free bytes available to the current user on the volume that holds `dir` (None = unknown).
 #[cfg(windows)]
 pub fn free_space_bytes(dir: &Path) -> Option<u64> {
@@ -2757,8 +2937,22 @@ fn is_transient_ytdlp_error(diags: &[String]) -> bool {
             || low.contains("timeout")
             || low.contains("connection reset")
             || low.contains("connection aborted")
+            || low.contains("connection refused")
             || low.contains("temporary failure")
+            || low.contains("getaddrinfo failed")
+            || low.contains("failed to resolve")
+            || low.contains("name resolution")
+            || low.contains("could not resolve")
+            || low.contains("network is unreachable")
+            || low.contains("no route to host")
+            || low.contains("incomplete read")
+            || low.contains("incompleteread")
+            || low.contains("broken pipe")
             || low.contains("unable to download webpage")
+            || low.contains("unable to download video data")
+            || low.contains("did not get any data blocks")
+            || low.contains("giving up after")
+            || (low.contains("fragment") && (low.contains("not found") || low.contains("failed")))
             || low.contains("http error 5")
             || low.contains("http error 429")
             || low.contains("eof")
@@ -3196,8 +3390,16 @@ pub fn launch_media_worker(app: AppHandle, task_id: String) {
                 "20",
                 "--extractor-retries",
                 "3",
+                "--abort-on-unavailable-fragments",
+                "--retry-sleep",
+                "fragment:exp=1:10",
+                "--retry-sleep",
+                "http:exp=1:10",
+                "--no-simulate",
+                "--print",
+                "before_dl:[ZR_META] %(duration)s | %(protocol)s | %(filesize)s | %(filesize_approx)s | %(title)s",
                 "--progress-template",
-                "download:[ZR_PROG] %(progress._percent_str)s | %(progress.downloaded_bytes)s | %(progress.total_bytes)s | %(progress.total_bytes_estimate)s | %(progress._speed_str)s | %(progress._eta_str)s",
+                "download:[ZR_PROG] %(progress._percent_str)s | %(progress.downloaded_bytes)s | %(progress.total_bytes)s | %(progress.total_bytes_estimate)s | %(progress._speed_str)s | %(progress._eta_str)s | %(progress.fragment_index)s | %(progress.fragment_count)s",
             ]);
 
             let effective_referer = if !options.referer.trim().is_empty() {
@@ -3537,10 +3739,10 @@ pub fn launch_media_worker(app: AppHandle, task_id: String) {
             cmd.args(["--username", u, "--password", pw]);
         }
 
-        // Aria2c Downloader (capped at 16 connections per server; includes speed limit & proxy)
+        // Aria2c Downloader (honors options.use_aria2c; capped at 16 connections per server)
         let aria2c_found =
             find_local_aria2c().is_some() || find_exe_in_augmented_path("aria2c").is_some();
-        if (options.use_aria2c || aria2c_found)
+        if options.use_aria2c
             && aria2c_found
             && !options.enable_clip
             && !is_hls
@@ -3635,6 +3837,7 @@ pub fn launch_media_worker(app: AppHandle, task_id: String) {
 
         let known_duration = Arc::new(Mutex::new(clip_target_duration.or(options.duration)));
         let last_percent = Arc::new(Mutex::new(initial_pct));
+        let last_combined_diags: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let run_ytdlp_pass = |
             target_out_tmpl: &str,
             target_stem: &str,
@@ -3653,7 +3856,10 @@ pub fn launch_media_worker(app: AppHandle, task_id: String) {
             let mut network_retries: usize = 0;
             let mut expired_refreshed = false;
             let mut current_media_url = options.url.clone();
-            let last_total_bytes = Arc::new(Mutex::new(0u64));
+            let pass_max_pct = Arc::new(Mutex::new(0.0f64));
+            let detected_hls = Arc::new(std::sync::atomic::AtomicBool::new(is_hls));
+            let meta_est_size = Arc::new(Mutex::new(0u64));
+            let last_total_bytes = Arc::new(Mutex::new(if is_resume_run && preserved_total > 0 { preserved_total } else { 0u64 }));
             let last_downloaded_bytes = Arc::new(Mutex::new(prog_offset_bytes));
             let current_stem = Arc::new(Mutex::new(target_stem.to_string()));
             let detected_output_path: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -3796,6 +4002,9 @@ pub fn launch_media_worker(app: AppHandle, task_id: String) {
                 let current_stem_clone = current_stem.clone();
                 let known_dur_std = known_duration.clone();
                 let last_pct_std = last_percent.clone();
+                let pass_max_pct_std = pass_max_pct.clone();
+                let detected_hls_std = detected_hls.clone();
+                let meta_est_size_std = meta_est_size.clone();
                 let last_tot_std = last_total_bytes.clone();
                 let last_down_std = last_downloaded_bytes.clone();
                 let completed_format_bytes = Arc::new(Mutex::new(0u64));
@@ -3811,10 +4020,50 @@ pub fn launch_media_worker(app: AppHandle, task_id: String) {
                         let mut phase_seen: Vec<String> = Vec::new();
                         let mut phase_total: usize = 1;
                         let mut last_emit_instant = Instant::now();
+                        let mut last_disk_measure = Instant::now() - Duration::from_secs(10);
+                        let mut cached_disk_bytes: u64 = 0;
                         let mut merge_hb_started = false;
                         read_lines_cr_or_lf(reader, |line| {
                             let trimmed = line.trim();
                             if trimmed.is_empty() {
+                                return true;
+                            }
+
+                            if trimmed.starts_with("[hlsnative]") {
+                                detected_hls_std.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+
+                            if let Some((dur_opt_meta, proto_meta, est_sz_opt, title_meta)) = parse_zr_meta_line(trimmed) {
+                                if let Some(d) = dur_opt_meta {
+                                    let mut kd = known_dur_std.lock().unwrap_or_else(|e| e.into_inner());
+                                    if kd.is_none() {
+                                        *kd = Some(d);
+                                    }
+                                }
+                                if proto_meta.contains("m3u8")
+                                    || proto_meta.contains("hls")
+                                    || proto_meta.contains("dash")
+                                    || proto_meta.contains("ism")
+                                {
+                                    detected_hls_std.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                if let Some(sz) = est_sz_opt {
+                                    let mut m = meta_est_size_std.lock().unwrap_or_else(|e| e.into_inner());
+                                    *m = sz;
+                                }
+                                if !title_meta.is_empty() && title_meta != "NA" {
+                                    let mut lock = captured_title_clone.lock().unwrap_or_else(|e| e.into_inner());
+                                    if lock.is_none() {
+                                        *lock = Some(title_meta.clone());
+                                    }
+                                    let clean_stem = strip_media_extension_for_stem(&crate::downloader::sanitize_filename(&title_meta));
+                                    if clean_stem.len() >= 3 {
+                                        let mut cur_s = current_stem_clone.lock().unwrap_or_else(|e| e.into_inner());
+                                        if cur_s.is_empty() || *cur_s == "Online Media" {
+                                            *cur_s = clean_stem;
+                                        }
+                                    }
+                                }
                                 return true;
                             }
 
@@ -3850,10 +4099,15 @@ pub fn launch_media_worker(app: AppHandle, task_id: String) {
                             }
                             if let Some(fpath) = format_file_from_line(trimmed) {
                                 if !phase_seen.contains(&fpath) {
-                                    if !phase_seen.is_empty() {
+                                    if let Some(prev_fpath) = phase_seen.last() {
                                         let prev_d = *last_down_std.lock().unwrap_or_else(|e| e.into_inner());
                                         let prev_t = *last_tot_std.lock().unwrap_or_else(|e| e.into_inner());
-                                        let prev_fmt_size = if prev_t > 0 { prev_t } else { prev_d };
+                                        let mut prev_fmt_size = if prev_t > 0 { prev_t } else { prev_d };
+                                        if prev_fmt_size == 0 {
+                                            if let Ok(meta) = fs::metadata(prev_fpath) {
+                                                prev_fmt_size = meta.len();
+                                            }
+                                        }
                                         *completed_fmt_std.lock().unwrap_or_else(|e| e.into_inner()) += prev_fmt_size;
                                         *last_down_std.lock().unwrap_or_else(|e| e.into_inner()) = 0;
                                         *last_tot_std.lock().unwrap_or_else(|e| e.into_inner()) = 0;
@@ -3968,31 +4222,89 @@ pub fn launch_media_worker(app: AppHandle, task_id: String) {
                                     let mut pct = pct_str.parse::<f64>().unwrap_or(0.0);
 
                                     let down_b = parts[1].parse::<u64>().unwrap_or(0);
-                                    let effective_down = prog_offset_bytes + down_b;
-                                    if effective_down > 0 {
-                                        *last_down_std.lock().unwrap_or_else(|e| e.into_inner()) = effective_down;
+                                    let tot_b_exact = parts[2].parse::<u64>().unwrap_or(0);
+                                    let tot_b_est = parts[3]
+                                        .parse::<f64>()
+                                        .ok()
+                                        .filter(|&f| f > 0.0)
+                                        .map(|f| f as u64)
+                                        .unwrap_or(0);
+                                    let frag_idx = parts
+                                        .get(6)
+                                        .and_then(|s| s.parse::<u64>().ok())
+                                        .unwrap_or(0);
+                                    let frag_count = parts
+                                        .get(7)
+                                        .and_then(|s| s.parse::<u64>().ok())
+                                        .unwrap_or(0);
+                                    if frag_count > 1 {
+                                        detected_hls_std.store(true, std::sync::atomic::Ordering::Relaxed);
                                     }
 
-                                    let mut tot_b = parts[2].parse::<u64>().unwrap_or(0);
-                                    if tot_b == 0 {
-                                        if let Ok(f) = parts[3].parse::<f64>() {
-                                            if f > 0.0 {
-                                                tot_b = f as u64;
-                                            }
-                                        }
-                                    }
-                                    let prev_tot = *last_tot_std.lock().unwrap_or_else(|e| e.into_inner());
-                                    if tot_b > 0 {
-                                        *last_tot_std.lock().unwrap_or_else(|e| e.into_inner()) = tot_b;
-                                    }
-
+                                    let hls_active = detected_hls_std.load(std::sync::atomic::Ordering::Relaxed);
                                     let done_prior = *completed_fmt_std.lock().unwrap_or_else(|e| e.into_inner());
-                                    let cur_d = done_prior + *last_down_std.lock().unwrap_or_else(|e| e.into_inner());
-                                    let stream_t = *last_tot_std.lock().unwrap_or_else(|e| e.into_inner());
-                                    let cur_t = if stream_t > 0 { done_prior + stream_t } else { 0 };
-                                    if pct <= 0.0 && cur_t > 0 && cur_d > 0 {
-                                        pct = ((cur_d as f64 / cur_t as f64) * 100.0).clamp(0.0, 99.0);
-                                    }
+                                    let mut speed_str = parts[4].to_string();
+                                    let mut eta_str = parts[5].to_string();
+
+                                    let (cur_d, cur_t) = if tot_b_exact == 0 && (hls_active || frag_count > 1) {
+                                        if last_disk_measure.elapsed() >= Duration::from_millis(400) {
+                                            let stem_val = current_stem_clone.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                            cached_disk_bytes = measure_partial_bytes(&pass_save_folder, &stem_val);
+                                            last_disk_measure = Instant::now();
+                                        }
+                                        let fallback_tot = {
+                                            let meta_est = *meta_est_size_std.lock().unwrap_or_else(|e| e.into_inner());
+                                            let prev_stream_t = *last_tot_std.lock().unwrap_or_else(|e| e.into_inner());
+                                            if meta_est > 0 {
+                                                meta_est
+                                            } else if prev_stream_t > 0 {
+                                                prev_stream_t
+                                            } else {
+                                                tot_b_est
+                                            }
+                                        };
+                                        let effective_disk = if cached_disk_bytes > 0 {
+                                            cached_disk_bytes
+                                        } else {
+                                            prog_offset_bytes + down_b
+                                        };
+                                        let (frag_pct, real_d, real_t) = compute_hls_fragment_progress(
+                                            frag_idx,
+                                            frag_count,
+                                            effective_disk,
+                                            fallback_tot,
+                                        );
+                                        if frag_count > 0 {
+                                            pct = frag_pct;
+                                        }
+                                        *last_down_std.lock().unwrap_or_else(|e| e.into_inner()) = real_d;
+                                        if real_t > 0 {
+                                            *last_tot_std.lock().unwrap_or_else(|e| e.into_inner()) = real_t;
+                                        }
+                                        let total_d = prog_offset_bytes + real_d;
+                                        let total_t = if real_t > 0 { done_prior + real_t } else { 0 };
+                                        let spd_bps = parse_human_size_to_bytes(&speed_str);
+                                        if spd_bps > 0 && total_t > total_d {
+                                            eta_str = crate::downloader::format_eta((total_t - total_d) / spd_bps);
+                                        }
+                                        (total_d, total_t)
+                                    } else {
+                                        let effective_down = prog_offset_bytes + down_b;
+                                        if effective_down > 0 {
+                                            *last_down_std.lock().unwrap_or_else(|e| e.into_inner()) = effective_down;
+                                        }
+                                        let tot_b = if tot_b_exact > 0 { tot_b_exact } else { tot_b_est };
+                                        if tot_b > 0 {
+                                            *last_tot_std.lock().unwrap_or_else(|e| e.into_inner()) = tot_b;
+                                        }
+                                        let total_d = done_prior + *last_down_std.lock().unwrap_or_else(|e| e.into_inner());
+                                        let stream_t = *last_tot_std.lock().unwrap_or_else(|e| e.into_inner());
+                                        let total_t = if stream_t > 0 { done_prior + stream_t } else { 0 };
+                                        if pct <= 0.0 && total_t > 0 && total_d > 0 {
+                                            pct = ((total_d as f64 / total_t as f64) * 100.0).clamp(0.0, 99.0);
+                                        }
+                                        (total_d, total_t)
+                                    };
 
                                     if let Some(total_dur) = target_clip_duration {
                                         if total_dur > 0.0 {
@@ -4000,9 +4312,10 @@ pub fn launch_media_worker(app: AppHandle, task_id: String) {
                                             pct = ((sec_done / total_dur) * 100.0).clamp(0.0, 99.0);
                                         }
                                     } else {
-                                        let is_multi_stream = phase_total > 1 || phase_seen.len() > 1 || is_hls;
+                                        let is_multi_stream = phase_total > 1 || phase_seen.len() > 1 || hls_active;
                                         if is_multi_stream {
                                             let first_is_audio = phase_seen.first().map(|f| is_audio_format_file(f)).unwrap_or(false);
+                                            let stream_t = *last_tot_std.lock().unwrap_or_else(|e| e.into_inner());
                                             let first_bytes = if phase_seen.len() <= 1 { stream_t } else { done_prior };
                                             let dur_hint = *known_dur_std.lock().unwrap_or_else(|e| e.into_inner());
                                             pct = multi_phase_percent_sized(pct, phase_seen.len().saturating_sub(1), phase_total.max(phase_seen.len()), first_is_audio, first_bytes, dur_hint);
@@ -4011,18 +4324,18 @@ pub fn launch_media_worker(app: AppHandle, task_id: String) {
                                         }
                                     }
 
-                                    let prev_pct = *last_pct_std.lock().unwrap_or_else(|e| e.into_inner());
-                                    if prev_pct >= 98.0 && tot_b > 0 && prev_tot > 0 && tot_b < prev_tot / 2 {
-                                        pct = 99.0;
-                                    }
+                                    let mut pass_prev = pass_max_pct_std.lock().unwrap_or_else(|e| e.into_inner());
                                     if pct <= 0.0 {
-                                        pct = prev_pct;
+                                        pct = *pass_prev;
                                     }
-                                    let smoothed_pct = pct.max(prev_pct).min(99.0);
+                                    let smoothed_pct = pct.max(*pass_prev).min(99.0);
+                                    *pass_prev = smoothed_pct;
+                                    drop(pass_prev);
                                     *last_pct_std.lock().unwrap_or_else(|e| e.into_inner()) = smoothed_pct;
 
-                                    let speed_str = parts[4].to_string();
-                                    let eta_str = parts[5].to_string();
+                                    if speed_str == "NA" || speed_str == "Unknown" {
+                                        speed_str.clear();
+                                    }
 
                                     emit_unified_media_progress(
                                         &app_std,
@@ -4050,7 +4363,8 @@ pub fn launch_media_worker(app: AppHandle, task_id: String) {
                                         pct = ((sec_done / total_dur) * 100.0).clamp(0.0, 99.0);
                                     }
                                 } else {
-                                    let is_multi_stream = phase_total > 1 || phase_seen.len() > 1 || is_hls;
+                                    let hls_active = detected_hls_std.load(std::sync::atomic::Ordering::Relaxed);
+                                    let is_multi_stream = phase_total > 1 || phase_seen.len() > 1 || hls_active;
                                     if is_multi_stream {
                                         let first_is_audio = phase_seen.first().map(|f| is_audio_format_file(f)).unwrap_or(false);
                                         let done_prior_dl = *completed_fmt_std.lock().unwrap_or_else(|e| e.into_inner());
@@ -4062,11 +4376,13 @@ pub fn launch_media_worker(app: AppHandle, task_id: String) {
                                         pct = pct.min(99.0);
                                     }
                                 }
-                                let prev_pct = *last_pct_std.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut pass_prev = pass_max_pct_std.lock().unwrap_or_else(|e| e.into_inner());
                                 if pct <= 0.0 {
-                                    pct = prev_pct;
+                                    pct = *pass_prev;
                                 }
-                                let smoothed = pct.max(prev_pct).min(99.0);
+                                let smoothed = pct.max(*pass_prev).min(99.0);
+                                *pass_prev = smoothed;
+                                drop(pass_prev);
                                 *last_pct_std.lock().unwrap_or_else(|e| e.into_inner()) = smoothed;
 
                                 let cur_t_before = *last_tot_std.lock().unwrap_or_else(|e| e.into_inner());
@@ -4454,6 +4770,10 @@ pub fn launch_media_worker(app: AppHandle, task_id: String) {
                     }
                 }
 
+                if let Ok(mut lc) = last_combined_diags.lock() {
+                    *lc = combined_diags.clone();
+                }
+
                 if exit_ok && kept_file.is_some() {
                     return PassOutcome::Success(kept_file);
                 }
@@ -4483,7 +4803,14 @@ pub fn launch_media_worker(app: AppHandle, task_id: String) {
                         .try_state::<crate::settings::SettingsState>()
                         .map(|s| s.get_blocking())
                         .unwrap_or_else(|| app_settings.clone());
-                    let extract_res = resolve_fresh_direct_url_sync(&cur_settings, &options.url);
+                    let extract_res = resolve_fresh_direct_url_sync(&cur_settings, &options.url)
+                        .or_else(|_| {
+                            if !options.referer.trim().is_empty() {
+                                resolve_fresh_direct_url_sync(&cur_settings, &options.referer)
+                            } else {
+                                Err("No fallback referer".to_string())
+                            }
+                        });
                     if let Ok(fresh_url) = extract_res {
                         if options.url.to_lowercase().contains(".m3u8") || current_media_url != fresh_url {
                             current_media_url = fresh_url;
@@ -4948,6 +5275,63 @@ pub fn launch_media_worker(app: AppHandle, task_id: String) {
             return;
         }
 
+        // Completeness verification: never mark a truncated video/audio (e.g. 30m out of 2h) as 100% Completed.
+        if !is_clipping_active && !is_subtitles_only {
+            let diags_snap = last_combined_diags.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let skipped_frags = diags_indicate_skipped_fragments(&diags_snap);
+            let expected_dur = clip_target_duration
+                .or(options.duration)
+                .or_else(|| *known_duration.lock().unwrap_or_else(|e| e.into_inner()))
+                .unwrap_or(0.0);
+            let actual_dur_opt = final_kept_file.as_deref().and_then(probe_media_duration);
+            let truncated_dur = match actual_dur_opt {
+                Some(actual) if is_media_truncated(expected_dur, actual) => Some(actual),
+                _ => None,
+            };
+
+            if skipped_frags || truncated_dur.is_some() {
+                let err_msg = if let Some(actual) = truncated_dur {
+                    format!(
+                        "Download incomplete: saved file is {} long, expected {} ({:.0}% missing). Partial/temp files were kept — click Resume or retry.",
+                        format_seconds_to_timestamp(actual),
+                        format_seconds_to_timestamp(expected_dur),
+                        ((expected_dur - actual) / expected_dur) * 100.0
+                    )
+                } else {
+                    "Download aborted because some media segments failed or were unavailable. Partial data was kept — click Resume to continue.".to_string()
+                };
+                let mut err_tail: Vec<String> = diags_snap.into_iter().rev().take(30).collect();
+                err_tail.reverse();
+                err_tail.push(err_msg.clone());
+                mark_task_error_with_log(&media_tasks, &tid, &err_msg, err_tail.clone());
+                crate::append_failure_log(&app, &tid, &task_stem, &options.url, &err_msg, &err_tail);
+                crate::spawn_save_all_tasks(&app);
+                let _ = app.emit(
+                    "download-error",
+                    serde_json::json!({ "id": tid.clone(), "error": err_msg, "errorLog": err_tail }),
+                );
+                let _ = app.emit(
+                    "download-progress",
+                    serde_json::json!({
+                        "id": tid.clone(),
+                        "percent": (*last_percent.lock().unwrap_or_else(|e| e.into_inner())).min(99.0),
+                        "status": "error",
+                        "error_message": err_msg,
+                        "errorLog": err_tail,
+                        "speed": "0 B/s",
+                        "speed_formatted": "0 B/s",
+                        "eta": "--",
+                        "eta_formatted": "--"
+                    }),
+                );
+                let app_q = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    crate::queue::process_queue(&app_q).await;
+                });
+                return;
+            }
+        }
+
         let mut checksum_status = String::new();
         let mut checksum_actual = String::new();
         if !options.expected_checksum.trim().is_empty() {
@@ -5389,6 +5773,7 @@ fn detect_local_aria2c_version() -> String {
 }
 
 fn collect_installed_tools_local() -> Vec<ToolStatus> {
+    cleanup_old_engine_backups();
     let _ = get_augmented_path();
     std::thread::scope(|s| {
         let h_yt = s.spawn(detect_local_ytdlp_version);
@@ -6831,5 +7216,41 @@ mod clip_chunk_tests {
         assert!(versions_match("v2.9.9", "2.9.9"));
         assert!(versions_match("1.37.0", "release-1.37.0"));
         assert!(!versions_match("2026.10.26", "2026.12.12"));
+    }
+
+    #[test]
+    fn hls_fragment_progress_keeps_real_disk_bytes_and_pct() {
+        // Simulates a 7.5 GB Twitch VOD at fragment 300/784 with ~2.87 GB on disk:
+        // even if yt-dlp's internal bytes inflated to 15.58 GB / 21.64 GB, our math stays accurate.
+        let disk_bytes: u64 = 2_870_000_000;
+        let (pct, down, est_tot) = compute_hls_fragment_progress(300, 784, disk_bytes, 21_640_000_000);
+        assert!((pct - 38.265).abs() < 0.05);
+        assert_eq!(down, disk_bytes);
+        assert!((est_tot as f64 - 7_500_266_667.0).abs() < 5_000_000.0);
+    }
+
+    #[test]
+    fn zr_meta_and_truncation_checks_catch_incomplete_videos() {
+        let parsed = parse_zr_meta_line("[ZR_META] 7845 | m3u8_native | NA | NA | Stream Title")
+            .expect("should parse [ZR_META]");
+        assert_eq!(parsed.0, Some(7845.0));
+        assert_eq!(parsed.1, "m3u8_native");
+        assert_eq!(parsed.2, None);
+        assert_eq!(parsed.3, "Stream Title");
+
+        // 30 minutes saved when 2h10m (7845s) expected -> truncated!
+        assert!(is_media_truncated(7845.0, 1800.0));
+        // Full download within 15% tolerance -> OK
+        assert!(!is_media_truncated(7845.0, 7840.0));
+        // Short <30s clips shouldn't false-positive on container rounding
+        assert!(!is_media_truncated(15.0, 12.0));
+
+        assert!(is_transient_ytdlp_error(&[
+            "ERROR: Failed to resolve 'd2vi6trrdongqn.cloudfront.net' ([Errno 11001] getaddrinfo failed)".to_string(),
+            "ERROR: unable to download video data".to_string(),
+        ]));
+        assert!(diags_indicate_skipped_fragments(&[
+            "WARNING: Skipping fragment 205".to_string(),
+        ]));
     }
 }
