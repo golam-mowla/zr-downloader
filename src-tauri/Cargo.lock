@@ -6847,7 +6847,7 @@ dependencies = [
 
 [[package]]
 name = "zr-downloader"
-version = "1.2.51"
+version = "1.3.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",

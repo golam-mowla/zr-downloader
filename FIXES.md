@@ -184,3 +184,18 @@
   - `install_engine` only tried `https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip`. Daily `autobuild-*` tags become the `latest` GitHub release while CI is still uploading zip assets (~5–10 minutes), causing HTTP 404 Not Found during that window.
 - **Fix (`install_engine`)**:
   - Added ordered mirror fallback URLs: tries `yt-dlp/FFmpeg-Builds/releases/latest/download/...` first, then falls back automatically to the completed rolling `latest` tag (`yt-dlp/FFmpeg-Builds/releases/download/latest/...`) and upstream (`FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/...`).
+
+
+## Universal HLS/Video Resume, WiFi-Drop Completeness & Engine Update Lock Fix (v1.3.0)
+- **Never Mark Truncated / WiFi-Dropped Videos as Completed (`media.rs`, `downloader.rs`, `App.tsx`)**:
+  - Added `--abort-on-unavailable-fragments` and exponential retry backoff (`--retry-sleep fragment:exp=1:10`, `--retry-sleep http:exp=1:10`) so HLS/DASH downloads across all sites (Twitch, Kick, YouTube, X/Twitter, Reddit, Facebook, Vimeo, etc.) abort cleanly when internet disconnects instead of silently skipping fragments and saving a partial 30-minute clip as "100% Completed".
+  - Expanded `is_transient_ytdlp_error()` to retry automatically on DNS / WiFi loss (`getaddrinfo failed`, `failed to resolve`, `incomplete read`, `unable to download video data`, fragment failures).
+  - Added post-download container duration check via `ffprobe` / `ffmpeg` (`probe_media_duration` + `is_media_truncated`) and skipped-fragment detection (`diags_indicate_skipped_fragments`), preserving `.part`/`.ytdl` files and marking incomplete outputs as `error` instead of `completed`.
+  - Forwarded `duration`, `referer`, `cookies`, `userAgent`, `priority`, `expectedChecksum`, `postDownloadAction`, and auth credentials from `App.tsx` (`handleAddMediaDownload`) into `ytdlp_download`.
+  - Guarded direct HTTP chunk workers (`downloader.rs`) against premature server EOF (`is_premature_chunk_eof`) and truncated `total_bytes` outputs.
+- **Pause/Resume Size & Progress Inflation Fix (`media.rs`)**:
+  - Added `--no-simulate --print "before_dl:[ZR_META] ..."` and fragment indices in `--progress-template` (`fragment_index` / `fragment_count`), calibrating HLS/fragmented byte totals from real `.part`/fragment bytes on disk (`measure_partial_bytes`, `compute_hls_fragment_progress`) instead of `yt-dlp`'s inflated `--continue` byte counts and peak bitrate estimates.
+  - Self-corrects stale progress percentages on Resume via per-pass monotonic tracking (`pass_max_pct`), and measures already-completed stream 1 sizes on dual-stream resumes (YouTube DASH).
+  - Honored `options.use_aria2c` strictly rather than forcing `aria2c` onto non-YouTube video platforms when disabled.
+- **Windows `yt-dlp.exe` Update `Access is denied (os error 5)` Fix (`media.rs`)**:
+  - Updated `replace_from_part()` to move a locked/running destination binary aside (`*.old.<ts>`) via NTFS rename before placing the newly downloaded binary, cleaning up `*.old*` backups automatically.

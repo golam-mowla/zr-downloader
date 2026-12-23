@@ -916,6 +916,10 @@ struct ChunkWorkerParams {
     refresh_guard: Arc<Mutex<bool>>,
 }
 
+fn is_premature_chunk_eof(pos: u64, chunk_end: u64) -> bool {
+    chunk_end > 0 && pos <= chunk_end
+}
+
 async fn run_chunk_worker(mut p: ChunkWorkerParams) -> Result<(), String> {
     let index = p.seg.index;
     let part_file_path = p.temp_dir.join(format!("chunk_{}.part", index));
@@ -1174,6 +1178,14 @@ async fn run_chunk_worker(mut p: ChunkWorkerParams) -> Result<(), String> {
                             }
                         }
                         Ok(None) => {
+                            let (pos, end) = *p.seg.bounds.lock().unwrap();
+                            if is_premature_chunk_eof(pos, end) {
+                                eprintln!(
+                                    "Chunk {} closed prematurely at {}/{} bytes. Reconnecting...",
+                                    index, pos, end
+                                );
+                                stream_interrupted = true;
+                            }
                             break;
                         }
                         Err(e) => {
@@ -1861,10 +1873,40 @@ pub async fn execute_multithreaded_download(
         }
     }
 
-    let final_size = tokio::fs::metadata(&final_path)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(total_bytes);
+    let final_size_meta = tokio::fs::metadata(&final_path).await.ok().map(|m| m.len());
+    if total_bytes > 0 {
+        if let Some(actual_len) = final_size_meta {
+            if actual_len < total_bytes {
+                let err_msg = format!(
+                    "Incomplete download: received {} bytes of {} expected. Please Resume or retry.",
+                    actual_len, total_bytes
+                );
+                let log_lines = vec![err_msg.clone(), format!("URL: {}", url)];
+                let mut tasks = state.tasks.write().await;
+                if let Some(t) = tasks.get_mut(&task_id) {
+                    t.status = "error".to_string();
+                    t.downloaded_bytes = actual_len;
+                    t.speed_bps = 0;
+                    t.speed_formatted = "0 B/s".to_string();
+                    t.eta_formatted = "--".to_string();
+                    t.error_message = Some(err_msg.clone());
+                    t.error_log = log_lines.clone();
+                    crate::append_failure_log(&app, &task_id, &t.filename, &t.url, &err_msg, &log_lines);
+                    let _ = app.emit(
+                        "download-error",
+                        serde_json::json!({ "id": task_id, "error": err_msg, "errorLog": log_lines }),
+                    );
+                    let _ = app.emit("download-progress", t.clone());
+                    let _ = app.emit("zr://progress", t.clone());
+                }
+                crate::spawn_save_all_tasks(&app);
+                crate::queue::kick_queue(app);
+                return Err(err_msg);
+            }
+        }
+    }
+
+    let final_size = final_size_meta.unwrap_or(total_bytes);
 
     {
         let mut tasks = state.tasks.write().await;
@@ -2019,5 +2061,13 @@ mod tests {
         assert_eq!(task.downloaded_bytes, 550);
         assert!((task.percent - 55.0).abs() < 0.01);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunk_eof_completeness_detects_early_close() {
+        assert!(is_premature_chunk_eof(500, 999));
+        assert!(is_premature_chunk_eof(999, 999));
+        assert!(!is_premature_chunk_eof(1000, 999));
+        assert!(!is_premature_chunk_eof(500, 0));
     }
 }
