@@ -2,6 +2,7 @@ package com.golammowla.zrdownloader.data.network
 
 import com.golammowla.zrdownloader.domain.model.SegmentInfo
 import kotlinx.coroutines.runBlocking
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -30,6 +31,7 @@ class DownloadEngineTest {
     private fun newClient(): OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(5, TimeUnit.SECONDS)
+        .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
         .retryOnConnectionFailure(false)
         .build()
 
@@ -431,7 +433,9 @@ class DownloadEngineTest {
         val transientAttempts = AtomicInteger(0)
         withServer({ sock, _, _ ->
             transientAttempts.incrementAndGet()
-            sock.getOutputStream().write("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".toByteArray())
+            sock.getOutputStream().write(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray()
+            )
             sock.getOutputStream().flush()
         }) { url ->
             var threw = false
@@ -459,7 +463,9 @@ class DownloadEngineTest {
         val permAttempts = AtomicInteger(0)
         withServer({ sock, _, _ ->
             permAttempts.incrementAndGet()
-            sock.getOutputStream().write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".toByteArray())
+            sock.getOutputStream().write(
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray()
+            )
             sock.getOutputStream().flush()
         }) { url ->
             var threwPerm = false
