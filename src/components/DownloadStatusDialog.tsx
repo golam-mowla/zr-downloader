@@ -74,7 +74,14 @@ export const DownloadStatusDialog: React.FC<DownloadStatusDialogProps> = ({
   const isError = task.status === "error" && !isWarning;
   const isFileReady = isCompleted || isWarning;
 
-  const percent = task.percent > 0 ? task.percent : total > 0 ? (downloaded / total) * 100 : 0;
+  const exceededStaleTotal = !isFileReady && total > 0 && downloaded > total;
+  const percent = exceededStaleTotal
+    ? 0
+    : task.percent > 0
+    ? task.percent
+    : total > 0
+    ? (downloaded / total) * 100
+    : 0;
   const rawClamped = Math.min(100, Math.max(0, percent));
   const clampedPercent = isError && rawClamped >= 100 ? 99 : rawClamped;
 
