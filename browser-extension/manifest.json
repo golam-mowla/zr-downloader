@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ZR Downloader Assistant",
-  "version": "3.8.1",
+  "version": "3.8.2",
   "description": "High-speed 16-segment HTTP download accelerator and intelligent media stream grabber for ZR Downloader.",
   "icons": {
     "16": "icons/icon16.png",
@@ -41,9 +41,24 @@
     },
     {
       "matches": [
+        "*://*.facebook.com/*",
+        "*://facebook.com/*",
+        "*://*.fb.watch/*",
+        "*://*.instagram.com/*",
+        "*://instagram.com/*"
+      ],
+      "js": [
+        "social-main-world.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
         "<all_urls>"
       ],
       "js": [
+        "media-target-utils.js",
         "content.js"
       ],
       "run_at": "document_end"

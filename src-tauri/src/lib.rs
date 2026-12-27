@@ -1760,6 +1760,7 @@ pub fn parse_open_query(query_str: &str) -> Option<serde_json::Value> {
     let mut low_disk_space = false;
     let mut target_cookies = None;
     let mut target_user_agent = None;
+    let mut target_audio_url = None;
 
     for part in query_str.split('&') {
         if part.is_empty() {
@@ -1795,6 +1796,8 @@ pub fn parse_open_query(query_str: &str) -> Option<serde_json::Value> {
             target_cookies = Some(decode_percent_encoded(&part[8..]));
         } else if lower.starts_with("useragent=") {
             target_user_agent = Some(decode_percent_encoded(&part[10..]));
+        } else if lower.starts_with("audiourl=") {
+            target_audio_url = Some(decode_percent_encoded(&part[9..]));
         }
     }
 
@@ -1818,6 +1821,7 @@ pub fn parse_open_query(query_str: &str) -> Option<serde_json::Value> {
                 "lowDiskSpace": low_disk_space,
                 "cookies": target_cookies,
                 "userAgent": target_user_agent,
+                "audioUrl": target_audio_url,
             }));
         }
     }
@@ -1846,6 +1850,7 @@ pub fn parse_open_json(body: &str) -> Option<serde_json::Value> {
                     "lowDiskSpace": v.get("lowDiskSpace").and_then(|l| l.as_bool()).unwrap_or(false),
                     "cookies": v.get("cookies").and_then(|c| c.as_str()),
                     "userAgent": v.get("userAgent").and_then(|u| u.as_str()),
+                    "audioUrl": v.get("audioUrl").and_then(|a| a.as_str()),
                 }));
             }
         }
@@ -2164,28 +2169,61 @@ async fn start_local_bridge(app_handle: AppHandle) {
                     return;
                 }
 
-                if first_line.starts_with("GET /formats?") {
+                if (req_method.eq_ignore_ascii_case("POST") && req_path == "/formats")
+                    || first_line.starts_with("GET /formats?")
+                {
                     // Real, accurate quality list for the browser extension (IDM-style), powered by yt-dlp.
-                    let q = &first_line["GET /formats?".len()..];
-                    let q = q.split(" HTTP/").next().unwrap_or(q);
                     let mut target = String::new();
-                    for part in q.split('&') {
-                        if let Some(v) = part.strip_prefix("url=") {
-                            target = decode_percent_encoded(v);
+                    let mut fmt_cookies: Option<String> = None;
+                    let mut fmt_ua: Option<String> = None;
+                    let mut fmt_referer: Option<String> = None;
+
+                    if req_method.eq_ignore_ascii_case("POST") {
+                        if let Some(body_start) = req_str.find("\r\n\r\n") {
+                            let body = &req_str[body_start + 4..];
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
+                                if let Some(u) = v.get("url").and_then(|s| s.as_str()) {
+                                    target = u.to_string();
+                                }
+                                fmt_cookies = v.get("cookies").and_then(|s| s.as_str()).map(|s| s.to_string());
+                                fmt_ua = v.get("userAgent").and_then(|s| s.as_str()).map(|s| s.to_string());
+                                fmt_referer = v
+                                    .get("referer")
+                                    .or_else(|| v.get("referrer"))
+                                    .and_then(|s| s.as_str())
+                                    .map(|s| s.to_string());
+                            }
+                        }
+                    } else if let Some(q_start) = first_line.find("GET /formats?") {
+                        let q = &first_line[q_start + "GET /formats?".len()..];
+                        let q = q.split(" HTTP/").next().unwrap_or(q);
+                        for part in q.split('&') {
+                            if let Some(v) = part.strip_prefix("url=") {
+                                target = decode_percent_encoded(v);
+                            } else if let Some(v) = part
+                                .strip_prefix("referer=")
+                                .or_else(|| part.strip_prefix("referrer="))
+                            {
+                                fmt_referer = Some(decode_percent_encoded(v));
+                            }
                         }
                     }
+
                     let (status_line, body) = if target.trim().is_empty() {
                         ("400 Bad Request", "{\"error\":\"missing_url\"}".to_string())
                     } else {
                         match tokio::time::timeout(
                             std::time::Duration::from_secs(60),
-                            media::fetch_media_info_with_app(
+                            media::fetch_media_info_with_headers(
                                 Some(handle.clone()),
                                 target.clone(),
                                 None,
                                 None,
                                 None,
                                 None,
+                                fmt_cookies,
+                                fmt_ua,
+                                fmt_referer,
                             ),
                         )
                         .await
