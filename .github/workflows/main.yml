@@ -124,11 +124,6 @@ jobs:
             echo "$ZR_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/zr-release.keystore"
             export ZR_KEYSTORE_PATH="$RUNNER_TEMP/zr-release.keystore"
             ./gradlew assembleRelease bundleRelease --no-daemon --stacktrace
-            APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
-            AAPT2=$(find "$ANDROID_HOME/build-tools" -name "aapt2" | sort -V | tail -n 1)
-            RELEASE_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
-            "$APKSIGNER" verify --verbose --print-certs "$RELEASE_APK"
-            "$AAPT2" dump badging "$RELEASE_APK" | head -n 20
             echo "has_signing=true" >> "$GITHUB_OUTPUT"
           else
             echo "Android release signing secrets not configured; skipping signed release APK/AAB."

@@ -239,8 +239,6 @@ pub struct DownloadOptions {
     pub cookies: Option<String>,
     #[serde(default, alias = "userAgent", alias = "user_agent")]
     pub user_agent: Option<String>,
-    #[serde(default, alias = "audioUrl", alias = "audio_url", alias = "audioStreamUrl", alias = "audio_stream_url")]
-    pub audio_stream_url: Option<String>,
 }
 
 impl Default for DownloadOptions {
@@ -305,7 +303,6 @@ impl Default for DownloadOptions {
             auth_password: String::new(),
             cookies: None,
             user_agent: None,
-            audio_stream_url: None,
         }
     }
 }
@@ -1534,9 +1531,6 @@ async fn run_ytdlp_inspect_once(
     cookies_file: Option<String>,
     proxy: Option<String>,
     discovery_args: Option<String>,
-    cookie_header: Option<String>,
-    user_agent: Option<String>,
-    referer: Option<String>,
 ) -> Result<std::process::Output, String> {
     let is_raw_cdn = is_raw_stream_cdn(&target_url);
     let has_browser_cookie = !is_raw_cdn
@@ -1558,9 +1552,6 @@ async fn run_ytdlp_inspect_once(
         let cf = cookies_file.clone();
         let pr = proxy.clone();
         let da = discovery_args.clone();
-        let ch = if is_raw_cdn { None } else { cookie_header.clone() };
-        let ua = user_agent.clone();
-        let rf = referer.clone();
 
         let output = tauri::async_runtime::spawn_blocking(move || {
             // Same lean invocation as GM Downloader: plain --dump-single-json, no hard kill timeout.
@@ -1587,25 +1578,6 @@ async fn run_ytdlp_inspect_once(
 
             if let Some(arg) = extractor_arg {
                 cmd.args(["--extractor-args", arg]);
-            }
-
-            if let Some(ref c_hdr) = ch {
-                let c_trim = c_hdr.trim();
-                if !c_trim.is_empty() {
-                    cmd.args(["--add-header", &format!("Cookie:{}", c_trim)]);
-                }
-            }
-            if let Some(ref ua_hdr) = ua {
-                let ua_trim = ua_hdr.trim();
-                if !ua_trim.is_empty() {
-                    cmd.args(["--user-agent", ua_trim]);
-                }
-            }
-            if let Some(ref ref_hdr) = rf {
-                let ref_trim = ref_hdr.trim();
-                if !ref_trim.is_empty() {
-                    cmd.args(["--referer", ref_trim]);
-                }
             }
 
             if let Some(ref browser) = cb {
@@ -1721,51 +1693,17 @@ pub async fn fetch_media_info_with_app(
     proxy: Option<String>,
     discovery_args: Option<String>,
 ) -> Result<MediaInfo, String> {
-    fetch_media_info_with_headers(
-        app,
-        url,
-        cookies_browser,
-        cookies_file,
-        proxy,
-        discovery_args,
-        None,
-        None,
-        None,
-    )
-    .await
-}
-
-pub async fn fetch_media_info_with_headers(
-    app: Option<AppHandle>,
-    url: String,
-    cookies_browser: Option<String>,
-    cookies_file: Option<String>,
-    proxy: Option<String>,
-    discovery_args: Option<String>,
-    cookie_header: Option<String>,
-    user_agent: Option<String>,
-    referer: Option<String>,
-) -> Result<MediaInfo, String> {
     let raw_trimmed = url.trim();
     if raw_trimmed.is_empty() {
         return Err("URL cannot be empty".to_string());
     }
     let clean_url = canonicalize_inspect_url(raw_trimmed);
-    let has_cookie_hdr = cookie_header
-        .as_deref()
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
-    let cache_key = if has_cookie_hdr {
-        format!("{}#auth", clean_url)
-    } else {
-        clean_url.clone()
-    };
 
     // Return cached result if fresh (< 10 minutes)
     if let Ok(mut guard) = FORMATS_CACHE.lock() {
         if let Some(map) = guard.as_mut() {
             map.retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(600));
-            if let Some((ts, cached)) = map.get(&cache_key) {
+            if let Some((ts, cached)) = map.get(&clean_url) {
                 if ts.elapsed() < Duration::from_secs(600) {
                     return Ok(cached.clone());
                 }
@@ -1779,7 +1717,7 @@ pub async fn fetch_media_info_with_headers(
         let lock = INFLIGHT_INSPECTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
         lock.lock()
             .ok()
-            .and_then(|map| map.get(&cache_key).cloned())
+            .and_then(|map| map.get(&clean_url).cloned())
     };
     if let Some(mut rx) = existing_rx {
         if !*rx.borrow() {
@@ -1787,7 +1725,7 @@ pub async fn fetch_media_info_with_headers(
         }
         if let Ok(guard) = FORMATS_CACHE.lock() {
             if let Some(map) = guard.as_ref() {
-                if let Some((ts, cached)) = map.get(&cache_key) {
+                if let Some((ts, cached)) = map.get(&clean_url) {
                     if ts.elapsed() < Duration::from_secs(600) {
                         return Ok(cached.clone());
                     }
@@ -1800,10 +1738,10 @@ pub async fn fetch_media_info_with_headers(
         let (tx, rx) = tokio::sync::watch::channel(false);
         let lock = INFLIGHT_INSPECTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
         if let Ok(mut map) = lock.lock() {
-            map.insert(cache_key.clone(), rx);
+            map.insert(clean_url.clone(), rx);
         }
         InflightInspectGuard {
-            key: cache_key.clone(),
+            key: clean_url.clone(),
             tx,
         }
     };
@@ -1879,9 +1817,6 @@ pub async fn fetch_media_info_with_headers(
             eff_cookies_file.clone(),
             eff_proxy.clone(),
             discovery_args.clone(),
-            cookie_header.clone(),
-            user_agent.clone(),
-            referer.clone(),
         )
         .await
         {
@@ -2166,7 +2101,7 @@ pub async fn fetch_media_info_with_headers(
 
     if let Ok(mut guard) = FORMATS_CACHE.lock() {
         let map = guard.get_or_insert_with(HashMap::new);
-        map.insert(cache_key, (Instant::now(), info.clone()));
+        map.insert(clean_url, (Instant::now(), info.clone()));
     }
 
     Ok(info)
@@ -3289,235 +3224,6 @@ pub fn launch_media_worker(app: AppHandle, task_id: String) {
 
         let is_subtitles_only = options.download_mode == "subtitles";
 
-        // Fast dual-stream muxing path when browser extension sniffed separate DASH video + audio URLs
-        if let Some(ref aud_url_raw) = options.audio_stream_url {
-            let aud_url = aud_url_raw.trim();
-            if !aud_url.is_empty() && !is_subtitles_only {
-                let raw_name = options
-                    .custom_filename
-                    .as_deref()
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Online Media");
-                let base_stem = strip_media_extension_for_stem(raw_name);
-                let safe_stem = crate::downloader::truncate_stem_for_folder(
-                    &options.save_folder,
-                    if base_stem.is_empty() { "Online Media" } else { &base_stem },
-                    16,
-                );
-                let folder_path = Path::new(&options.save_folder);
-                let _ = fs::create_dir_all(folder_path);
-                let mut dest_path = folder_path.join(format!("{}.mp4", safe_stem));
-                if dest_path.exists() && !options.overwrite_files {
-                    for i in 1..1000 {
-                        let cand = folder_path.join(format!("{} ({}).mp4", safe_stem, i));
-                        if !cand.exists() {
-                            dest_path = cand;
-                            break;
-                        }
-                    }
-                }
-                let final_name = dest_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("Online Media.mp4")
-                    .to_string();
-                let part_path = folder_path.join(format!(".zr_mux_{}.mp4.part", tid));
-                let _ = fs::remove_file(&part_path);
-
-                let Some(ffmpeg_path) = ensure_ffmpeg_available() else {
-                    let err_msg = "FFmpeg not found (required to merge video and audio streams).".to_string();
-                    mark_task_error(&media_tasks, &tid, &err_msg);
-                    crate::spawn_save_all_tasks(&app);
-                    let _ = app.emit("download-error", serde_json::json!({ "id": tid, "error": err_msg }));
-                    let app_q = app.clone();
-                    tauri::async_runtime::spawn(async move { crate::queue::process_queue(&app_q).await; });
-                    return;
-                };
-
-                let ua = options
-                    .user_agent
-                    .as_deref()
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
-                let referer_hdr = if !options.referer.trim().is_empty() {
-                    options.referer.trim().to_string()
-                } else {
-                    origin_of(&options.url)
-                };
-                let mut hdr_lines = format!("User-Agent: {}\r\n", ua);
-                if !referer_hdr.is_empty() {
-                    hdr_lines.push_str(&format!("Referer: {}\r\n", referer_hdr));
-                }
-                if let Some(ref ck) = options.cookies {
-                    let ck_trim = ck.trim();
-                    if !ck_trim.is_empty() {
-                        hdr_lines.push_str(&format!("Cookie: {}\r\n", ck_trim));
-                    }
-                }
-
-                let mut cmd = make_command_from_path(&ffmpeg_path.to_string_lossy());
-                cmd.args(["-y", "-progress", "pipe:1", "-nostats"]);
-                cmd.args(["-headers", &hdr_lines, "-i", options.url.trim()]);
-                cmd.args(["-headers", &hdr_lines, "-i", aud_url]);
-                cmd.args(["-c", "copy", "-movflags", "+faststart", "-f", "mp4"]);
-                cmd.arg(part_path.to_string_lossy().as_ref());
-                cmd.stdin(Stdio::null());
-                cmd.stdout(Stdio::piped());
-                cmd.stderr(Stdio::piped());
-
-                if let Ok(mut child) = cmd.spawn() {
-                    active_pids.lock().unwrap_or_else(|e| e.into_inner()).insert(tid.clone(), child.id());
-                    let err_buf: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-                    let err_buf_c = err_buf.clone();
-                    let stderr_h = child.stderr.take().map(|se| {
-                        std::thread::spawn(move || {
-                            read_lines_cr_or_lf(std::io::BufReader::new(se), |l| {
-                                let t = l.trim();
-                                if !t.is_empty() {
-                                    let mut g = err_buf_c.lock().unwrap_or_else(|e| e.into_inner());
-                                    if g.len() >= 80 { g.remove(0); }
-                                    g.push(t.to_string());
-                                }
-                                true
-                            });
-                        })
-                    });
-                    let app_p = app.clone();
-                    let tasks_p = media_tasks.clone();
-                    let tid_p = tid.clone();
-                    let last_pct_p = Arc::new(Mutex::new(2.0f64));
-                    let dur_p = options.duration;
-                    let stdout_h = child.stdout.take().map(|so| {
-                        std::thread::spawn(move || {
-                            let mut cur_sec = 0.0f64;
-                            let mut cur_size = 0u64;
-                            read_lines_cr_or_lf(std::io::BufReader::new(so), |l| {
-                                let t = l.trim();
-                                if let Some(us) = t.strip_prefix("out_time_us=") {
-                                    if let Ok(v) = us.parse::<f64>() {
-                                        cur_sec = v / 1_000_000.0;
-                                    }
-                                } else if let Some(tb) = t.strip_prefix("total_size=") {
-                                    if let Ok(v) = tb.parse::<u64>() {
-                                        cur_size = v;
-                                    }
-                                } else if t.starts_with("progress=") {
-                                    emit_ffmpeg_progress_update(
-                                        &app_p,
-                                        &tasks_p,
-                                        &tid_p,
-                                        cur_sec,
-                                        cur_size,
-                                        "1x",
-                                        dur_p,
-                                        &last_pct_p,
-                                        false,
-                                    );
-                                }
-                                true
-                            });
-                        })
-                    });
-
-                    let mut exit_ok = false;
-                    loop {
-                        match child.try_wait() {
-                            Ok(Some(st)) => {
-                                exit_ok = st.success();
-                                break;
-                            }
-                            Ok(None) => {
-                                if cancelled_tasks.lock().unwrap_or_else(|e| e.into_inner()).get(&tid).copied().unwrap_or(false) {
-                                    kill_process_tree(child.id());
-                                    let _ = child.kill();
-                                    let _ = child.wait();
-                                    break;
-                                }
-                                std::thread::sleep(Duration::from_millis(100));
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    if let Some(h) = stderr_h { let _ = h.join(); }
-                    if let Some(h) = stdout_h { let _ = h.join(); }
-                    active_pids.lock().unwrap_or_else(|e| e.into_inner()).remove(&tid);
-
-                    let was_cancelled = cancelled_tasks.lock().unwrap_or_else(|e| e.into_inner()).get(&tid).copied().unwrap_or(false);
-                    if was_cancelled {
-                        let _ = fs::remove_file(&part_path);
-                        if let Ok(mut lock) = media_tasks.lock() {
-                            if let Some(t) = lock.get_mut(&tid) {
-                                t.status = "paused".to_string();
-                                t.speed_bps = 0;
-                                t.speed_formatted = "0 B/s".to_string();
-                                t.eta_formatted = "--".to_string();
-                            }
-                        }
-                        crate::spawn_save_all_tasks(&app);
-                        let _ = app.emit("download-progress", serde_json::json!({ "id": tid, "status": "paused" }));
-                        let app_q = app.clone();
-                        tauri::async_runtime::spawn(async move { crate::queue::process_queue(&app_q).await; });
-                        return;
-                    }
-
-                    if exit_ok && part_path.exists() {
-                        if fs::rename(&part_path, &dest_path).is_err() {
-                            let _ = fs::copy(&part_path, &dest_path);
-                            let _ = fs::remove_file(&part_path);
-                        }
-                        let final_sz = fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
-                        if final_sz > 0 {
-                            if let Ok(mut lock) = media_tasks.lock() {
-                                if let Some(t) = lock.get_mut(&tid) {
-                                    t.filename = final_name.clone();
-                                    t.save_path = options.save_folder.clone();
-                                    t.total_bytes = final_sz;
-                                    t.downloaded_bytes = final_sz;
-                                    t.percent = 100.0;
-                                    t.speed_bps = 0;
-                                    t.speed_formatted = "Finished".to_string();
-                                    t.eta_formatted = "00:00:00".to_string();
-                                    t.status = "completed".to_string();
-                                }
-                            }
-                            crate::spawn_save_all_tasks(&app);
-                            let payload = serde_json::json!({
-                                "id": tid.clone(),
-                                "taskId": tid.clone(),
-                                "filename": final_name.clone(),
-                                "save_path": options.save_folder.clone(),
-                                "percent": 100.0,
-                                "total_bytes": final_sz,
-                                "downloaded_bytes": final_sz,
-                                "status": "completed",
-                                "speed_formatted": "Finished",
-                                "eta_formatted": "00:00:00",
-                            });
-                            let _ = app.emit("download-progress", payload.clone());
-                            let _ = app.emit("download-complete", payload);
-                            let app_q = app.clone();
-                            tauri::async_runtime::spawn(async move { crate::queue::process_queue(&app_q).await; });
-                            return;
-                        }
-                    }
-
-                    let _ = fs::remove_file(&part_path);
-                    let tail = err_buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    let err_msg = tail.last().cloned().unwrap_or_else(|| "Stream merge failed".to_string());
-                    mark_task_error_with_log(&media_tasks, &tid, &err_msg, tail.clone());
-                    crate::append_failure_log(&app, &tid, &final_name, &options.url, &err_msg, &tail);
-                    crate::spawn_save_all_tasks(&app);
-                    let _ = app.emit("download-error", serde_json::json!({ "id": tid.clone(), "error": err_msg, "errorLog": tail }));
-                    let _ = app.emit("download-progress", serde_json::json!({ "id": tid, "status": "error", "error_message": err_msg }));
-                    let app_q = app.clone();
-                    tauri::async_runtime::spawn(async move { crate::queue::process_queue(&app_q).await; });
-                    return;
-                }
-            }
-        }
-
         // Timeframe / Clipping Setup & Filename Suffix
         let mut is_clipping_active = false;
         let mut clip_target_duration: Option<f64> = None;
@@ -3868,8 +3574,8 @@ pub fn launch_media_worker(app: AppHandle, task_id: String) {
             };
 
             let fmt_expr = if options.url.contains("instagram.com") {
-                if !vid_sel.is_empty() && vid_sel != "bv*" && vid_sel != "best" {
-                    format!("{}+{}/{}/b/best", vid_sel, aud_sel, vid_sel)
+                if vid_sel.contains("height") {
+                    format!("{}+ba/b/best", vid_sel)
                 } else {
                     "bv*+ba/b/best".to_string()
                 }
