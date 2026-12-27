@@ -119,14 +119,22 @@ class DownloadViewModel @Inject constructor(
         )
     }
 
-    private val dialogFlow = combine(
+    private val dialogBaseFlow = combine(
         _isAddDialogOpen,
         _isGrabberDialogOpen,
         _isSettingsDialogOpen,
         _initialAddUrl,
         _currentTab
     ) { isAdd, isGrab, isSet, url, tab ->
-        DialogState(isAdd, isGrab, isSet, url, tab, _isUpdatingEngine.value, _engineUpdateMessage.value)
+        DialogState(isAdd, isGrab, isSet, url, tab, false, null)
+    }
+
+    private val dialogFlow = combine(
+        dialogBaseFlow,
+        _isUpdatingEngine,
+        _engineUpdateMessage
+    ) { base, isUpdating, updateMsg ->
+        base.copy(isUpdating = isUpdating, updateMsg = updateMsg)
     }
 
     val uiState: StateFlow<DownloadUiState> = combine(
@@ -157,8 +165,8 @@ class DownloadViewModel @Inject constructor(
             currentTab = dialogs.currentTab,
             ytdlpVersion = prefs.ytdlpVersion,
             ffmpegVersion = prefs.ffmpegVersion,
-            isUpdatingEngine = _isUpdatingEngine.value,
-            engineUpdateMessage = _engineUpdateMessage.value
+            isUpdatingEngine = dialogs.isUpdating,
+            engineUpdateMessage = dialogs.updateMsg
         )
     }.stateIn(
         scope = viewModelScope,
@@ -297,10 +305,9 @@ class DownloadViewModel @Inject constructor(
     fun updateFfmpegEngine() {
         viewModelScope.launch(Dispatchers.IO) {
             _isUpdatingEngine.value = true
-            _engineUpdateMessage.value = "Updating FFmpeg Muxer..."
             try {
                 preferencesRepository.updateFfmpegVersion("7.1")
-                _engineUpdateMessage.value = "FFmpeg stream engine active (v7.1)!"
+                _engineUpdateMessage.value = "Bundled FFmpeg v7.1 active (updates ship with app releases)."
             } finally {
                 _isUpdatingEngine.value = false
             }

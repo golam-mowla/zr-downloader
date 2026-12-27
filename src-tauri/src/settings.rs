@@ -178,8 +178,6 @@ pub struct AppSettings {
     pub preserve_last_modified: bool,
     #[serde(default = "default_true")]
     pub verify_ssl: bool,
-    #[serde(default = "default_true")]
-    pub use_system_dns: bool,
     #[serde(default)]
     pub delete_files_on_remove: bool,
     #[serde(default)]
@@ -202,7 +200,6 @@ pub struct AppSettings {
     // UX & App Shell
     pub clipboard_monitor: bool,
     pub start_with_windows: bool,
-    pub minimize_to_tray: bool,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
 
@@ -257,7 +254,6 @@ impl Default for AppSettings {
             name_conflict: "keep_both".to_string(),
             preserve_last_modified: false,
             verify_ssl: true,
-            use_system_dns: true,
             delete_files_on_remove: false,
             remove_missing_tasks: false,
             proxy_enabled: false,
@@ -271,7 +267,6 @@ impl Default for AppSettings {
             site_credentials: Vec::new(),
             clipboard_monitor: false,
             start_with_windows: false,
-            minimize_to_tray: false,
             close_to_tray: true,
             bridge_port: 9666,
             bridge_auto_port: true,

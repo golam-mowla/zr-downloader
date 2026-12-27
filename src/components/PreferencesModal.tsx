@@ -99,7 +99,6 @@ const DEFAULT_APP_SETTINGS: AppSettings = {
   siteCredentials: [],
   clipboardMonitor: false,
   startWithWindows: false,
-  minimizeToTray: false,
   closeToTray: true,
   bridgePort: 9666,
   bridgeAutoPort: true,
@@ -107,7 +106,6 @@ const DEFAULT_APP_SETTINGS: AppSettings = {
   nameConflict: "keep_both",
   preserveLastModified: false,
   verifySsl: true,
-  useSystemDns: true,
   deleteFilesOnRemove: false,
   removeMissingTasks: false,
   headerPresets: [],
@@ -884,21 +882,6 @@ export const PreferencesModal: React.FC<PreferencesModalProps> = ({
                         checked={Boolean(appSettings.removeMissingTasks)}
                         onChange={(e) =>
                           setAppSettings((p) => ({ ...p, removeMissingTasks: e.target.checked }))
-                        }
-                        className="w-4 h-4 accent-blue-600 cursor-pointer"
-                      />
-                    </label>
-
-                    <label className="flex items-center justify-between p-2 rounded-lg border border-zr bg-zr-surface cursor-pointer">
-                      <div>
-                        <span className="text-zr-primary font-medium block">Use System DNS</span>
-                        <span className="text-[10.5px] text-zr-secondary">OS native socket resolution</span>
-                      </div>
-                      <input
-                        type="checkbox"
-                        checked={appSettings.useSystemDns !== false}
-                        onChange={(e) =>
-                          setAppSettings((p) => ({ ...p, useSystemDns: e.target.checked }))
                         }
                         className="w-4 h-4 accent-blue-600 cursor-pointer"
                       />

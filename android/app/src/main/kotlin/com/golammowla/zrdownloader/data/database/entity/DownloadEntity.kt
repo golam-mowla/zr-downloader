@@ -28,7 +28,9 @@ data class DownloadEntity(
     val isResumable: Boolean = true,
     val errorMessage: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
-    val segmentsJson: String = "[]"
+    val segmentsJson: String = "[]",
+    val eTag: String? = null,
+    val lastModified: String? = null
 ) {
     fun toDomain(): DownloadItem {
         val parsedSegments = try {
@@ -63,7 +65,9 @@ data class DownloadEntity(
             isResumable = isResumable,
             errorMessage = errorMessage,
             createdAt = createdAt,
-            segments = parsedSegments
+            segments = parsedSegments,
+            eTag = eTag,
+            lastModified = lastModified
         )
     }
 
@@ -97,7 +101,9 @@ data class DownloadEntity(
                 isResumable = item.isResumable,
                 errorMessage = item.errorMessage,
                 createdAt = item.createdAt,
-                segmentsJson = jsonStr
+                segmentsJson = jsonStr,
+                eTag = item.eTag,
+                lastModified = item.lastModified
             )
         }
     }

@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -71,8 +72,24 @@ data class GrabberFormat(
     val isAudio: Boolean,
     val height: Int = 0,
     val streamUrl: String? = null,
-    val sizeText: String? = null
+    val sizeText: String? = null,
+    val codecTag: String? = null
 )
+
+private fun shortCodecName(vcodec: String?, acodec: String?, isAudioOnly: Boolean): String? {
+    val raw = (if (isAudioOnly) acodec else vcodec)?.trim()?.lowercase() ?: return null
+    if (raw.isEmpty() || raw == "none") return null
+    return when {
+        raw.startsWith("avc1") || raw.contains("h264") -> "H.264"
+        raw.startsWith("vp9") || raw.startsWith("vp09") -> "VP9"
+        raw.startsWith("av01") || raw.contains("av1") -> "AV1"
+        raw.startsWith("hev1") || raw.startsWith("hvc1") || raw.contains("hevc") -> "HEVC"
+        raw.startsWith("mp4a") -> "AAC"
+        raw.contains("opus") -> "Opus"
+        raw.contains("mp3") -> "MP3"
+        else -> raw.substringBefore('.').uppercase().take(8)
+    }
+}
 
 @Composable
 fun MediaGrabberDialog(
@@ -95,6 +112,7 @@ fun MediaGrabberDialog(
 
     var formatsList by remember { mutableStateOf(defaultFormats) }
     var selectedFormat by remember { mutableStateOf(defaultFormats[0]) }
+    var formatFilter by remember { mutableStateOf("all") } // "all" | "video" | "audio"
 
     var isInspecting by remember { mutableStateOf(false) }
     var inspectedTitle by remember { mutableStateOf<String?>(null) }
@@ -113,7 +131,6 @@ fun MediaGrabberDialog(
                 val info = withContext(Dispatchers.IO) {
                     val req = YoutubeDLRequest(clean)
                     req.addOption("--no-update")
-                    req.addOption("--no-check-certificates")
                     val lower = clean.lowercase()
                     if (lower.contains("youtube.com") || lower.contains("youtu.be")) {
                         req.addOption("--extractor-args", "youtube:player_client=android_vr,android,tv")
@@ -135,8 +152,8 @@ fun MediaGrabberDialog(
                 if (!raw.isNullOrEmpty()) {
                     val parsed = raw.mapNotNull { f ->
                         val fid = f.formatId ?: return@mapNotNull null
-                        val ext = f.ext ?: "mp4"
-                        if (ext.equals("mhtml", ignoreCase = true) || fid.startsWith("sb")) {
+                        val ext = (f.ext ?: "mp4").lowercase()
+                        if (ext == "mhtml" || fid.startsWith("sb")) {
                             return@mapNotNull null
                         }
                         val h = f.height
@@ -145,51 +162,59 @@ fun MediaGrabberDialog(
                         val acodec = f.acodec
                         val isAudioOnly = (vcodec == "none" || vcodec.isNullOrEmpty()) && !acodec.isNullOrEmpty() && acodec != "none"
                         val isVideoOnly = (acodec == "none" || acodec.isNullOrEmpty()) && !vcodec.isNullOrEmpty() && vcodec != "none"
-                        if (!isAudioOnly && h <= 0 && (vcodec == "none" || vcodec.isNullOrEmpty())) {
+                        if (!isAudioOnly && h <= 0 && (vcodec == "none" || vcodec.isNullOrEmpty()) && f.format.isNullOrBlank()) {
                             return@mapNotNull null
                         }
 
                         val sizeMb = if (f.fileSize > 0) String.format("%.1f MB", f.fileSize / (1024.0 * 1024.0)) else null
+                        val codec = shortCodecName(vcodec, acodec, isAudioOnly)
 
                         val label = when {
                             isAudioOnly -> {
                                 val abr = f.abr
                                 val bitr = if (abr > 0) "${abr}k" else "Audio"
-                                "Audio • $bitr • ${ext.uppercase()}"
+                                listOfNotNull("Audio", bitr, codec, ext.uppercase()).joinToString(" • ")
                             }
                             h > 0 -> {
-                                val fpsTag = if (fps > 30) "${fps}fps" else ""
-                                "${h}p $fpsTag • ${ext.uppercase()}".replace("  ", " ").trim()
+                                val resTag = if (fps > 30) "${h}p ${fps}fps" else "${h}p"
+                                val muxNote = if (isVideoOnly) "+Audio" else null
+                                listOfNotNull(resTag, codec, ext.uppercase(), muxNote).joinToString(" • ")
                             }
-                            else -> f.format ?: fid
+                            else -> {
+                                val desc = f.format?.takeIf { it.isNotBlank() } ?: fid
+                                listOfNotNull(desc, codec, ext.uppercase()).distinct().joinToString(" • ")
+                            }
                         }
 
                         GrabberFormat(
                             id = fid,
                             label = label,
-                            ext = if (isAudioOnly) "mp3" else "mp4",
+                            ext = if (isAudioOnly) ext else "mp4",
                             isAudio = isAudioOnly,
                             height = h,
                             streamUrl = f.url,
-                            sizeText = sizeMb
+                            sizeText = sizeMb,
+                            codecTag = fid
                         )
-                    }
+                    }.distinctBy { it.id }
 
-                    // Sort: video with highest resolution first (preferring mp4), then audio
+                    // Keep ALL available inspected formats: video sorted by resolution/fps/mp4, then audio by bitrate/id
                     val videoFormats = parsed
-                        .filter { !it.isAudio && it.height > 0 }
+                        .filter { !it.isAudio }
                         .sortedWith(
                             compareByDescending<GrabberFormat> { it.height }
                                 .thenByDescending { it.label.contains("MP4") }
+                                .thenByDescending { it.label.contains("H.264") }
                         )
-                        .distinctBy { it.label }
                     val audioFormats = parsed
                         .filter { it.isAudio }
-                        .distinctBy { it.label }
-                    val sorted = videoFormats + audioFormats
-                    if (sorted.isNotEmpty()) {
+                        .sortedBy { it.label }
+                    val bestAll = GrabberFormat("best", "Best Auto Quality (Video + Audio)", "mp4", false, 0, null, null, "auto")
+                    val mp3Extract = GrabberFormat("bestaudio", "Best Audio -> Convert to MP3", "mp3", true, 0, null, null, "mp3")
+                    val sorted = listOf(bestAll) + videoFormats + audioFormats + listOf(mp3Extract)
+                    if (sorted.size > 2) {
                         formatsList = sorted
-                        selectedFormat = sorted.first()
+                        selectedFormat = videoFormats.firstOrNull() ?: sorted.first()
                     }
                 }
             } catch (e: Throwable) {
@@ -393,23 +418,54 @@ fun MediaGrabberDialog(
 
                 Spacer(modifier = Modifier.height(12.dp))
 
-                Text(
-                    text = "Select Stream Quality (${formatsList.size} available)",
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
+                val visibleFormats = when (formatFilter) {
+                    "video" -> formatsList.filter { !it.isAudio }
+                    "audio" -> formatsList.filter { it.isAudio }
+                    else -> formatsList
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Formats (${visibleFormats.size} available)",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        listOf("all" to "All", "video" to "Video", "audio" to "Audio").forEach { (key, title) ->
+                            val active = formatFilter == key
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (active) PrimaryBlue else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                                    .clickable { formatFilter = key }
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                            ) {
+                                Text(
+                                    text = title,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (active) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                // Scrollable Format List (capped height)
+                // Scrollable Format List (shows all available video & audio formats)
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(160.dp),
+                        .heightIn(min = 160.dp, max = 230.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    items(formatsList) { fmt ->
+                    items(visibleFormats, key = { "${it.id}_${it.label}" }) { fmt ->
                         val isSelected = selectedFormat.id == fmt.id
                         val itemShape = RoundedCornerShape(12.dp)
                         Box(
@@ -455,6 +511,14 @@ fun MediaGrabberDialog(
                                 }
 
                                 Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (fmt.codecTag != null) {
+                                        Text(
+                                            text = "#${fmt.codecTag}",
+                                            fontSize = 10.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(end = 6.dp)
+                                        )
+                                    }
                                     if (fmt.sizeText != null) {
                                         Text(
                                             text = fmt.sizeText,
@@ -488,13 +552,14 @@ fun MediaGrabberDialog(
                                 ?.replace("[^a-zA-Z0-9._-]".toRegex(), "_")
                                 ?.take(80)
                             val qualityTag = when {
-                                selectedFormat.isAudio -> "[Audio]"
+                                selectedFormat.id == "bestaudio" -> "[Audio]"
+                                selectedFormat.isAudio -> "[audio_id_${selectedFormat.id}]"
                                 selectedFormat.id == "best" -> "[best]"
                                 selectedFormat.id.endsWith("p") && selectedFormat.height > 0 -> "[${selectedFormat.id}]"
                                 selectedFormat.height > 0 -> "[${selectedFormat.height}p_id_${selectedFormat.id}]"
                                 else -> "[fmt_${selectedFormat.id}]"
                             }
-                            val targetExt = if (selectedFormat.isAudio) "mp3" else "mp4"
+                            val targetExt = selectedFormat.ext.ifBlank { if (selectedFormat.isAudio) "m4a" else "mp4" }
                             val targetFilename = if (!sanitizedTitle.isNullOrBlank()) {
                                 "$sanitizedTitle $qualityTag.$targetExt"
                             } else {

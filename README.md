@@ -31,7 +31,7 @@ ZR Downloader is a unified cross-platform download ecosystem built for performan
 | **Segmentation** | 1 to 32 concurrent HTTP Range connections | 1 to 32 concurrent Range threads |
 | **Media Extraction** | Embedded yt-dlp & FFmpeg pipeline | Stream format selector (1080p, 720p, 480p, MP3) |
 | **Taskbar Progress** | Real-time dynamic Windows taskbar icon progress | Dynamic Foreground Notification + Live Progress |
-| **BitTorrent** | Embedded `librqbit` engine (DHT & PEX) | Magnet link interception & torrent queue |
+| **BitTorrent** | Embedded `librqbit` engine (DHT & PEX) | Desktop-only (shows guidance if opened on mobile) |
 | **Browser Integration** | Chrome / Brave / Edge extension (:9666 bridge) | Universal Android Intent Filters & Share Sheet |
 
 ---
@@ -65,7 +65,7 @@ Seamless 1-click download interception for Chrome, Brave, and Edge. Automaticall
 
 ---
 
-## 📦 Downloads (v2.0.0)
+## 📦 Downloads (v2.0.1)
 
 Grab the latest pre-compiled installers directly from [GitHub Releases](https://github.com/golam-mowla/zr-downloader/releases):
 

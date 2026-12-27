@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material3.Button
@@ -32,6 +33,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -42,6 +44,7 @@ import com.golammowla.zrdownloader.presentation.theme.PrimaryBlue
 fun AddDownloadDialog(
     initialUrl: String = "",
     onDismiss: () -> Unit,
+    onInspectMedia: ((String) -> Unit)? = null,
     onStartDownload: (url: String, filename: String?, connections: Int) -> Unit
 ) {
     var urlText by remember { mutableStateOf(initialUrl) }
@@ -133,7 +136,30 @@ fun AddDownloadDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                Spacer(modifier = Modifier.height(20.dp))
+                Spacer(modifier = Modifier.height(16.dp))
+
+                if (onInspectMedia != null) {
+                    Button(
+                        onClick = {
+                            val clean = urlText.trim()
+                            if (clean.isNotEmpty()) {
+                                onDismiss()
+                                onInspectMedia(clean)
+                            }
+                        },
+                        enabled = urlText.isNotBlank(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFF7C3AED),
+                            contentColor = Color.White
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(imageVector = Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Inspect Available Video / Audio Formats", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
 
                 // Actions
                 Row(

@@ -141,7 +141,6 @@ export interface AppSettings {
 
   clipboardMonitor: boolean;
   startWithWindows: boolean;
-  minimizeToTray: boolean;
   closeToTray: boolean;
 
   // Browser Bridge Integration
@@ -153,7 +152,6 @@ export interface AppSettings {
   nameConflict?: "keep_both" | "overwrite" | "ask" | string;
   preserveLastModified?: boolean;
   verifySsl?: boolean;
-  useSystemDns?: boolean;
   deleteFilesOnRemove?: boolean;
   removeMissingTasks?: boolean;
 

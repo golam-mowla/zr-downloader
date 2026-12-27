@@ -449,6 +449,7 @@ fun MainScreen(
             AddDownloadDialog(
                 initialUrl = uiState.initialAddUrl,
                 onDismiss = { viewModel.closeAddDialog() },
+                onInspectMedia = { url -> viewModel.openGrabberDialog(url) },
                 onStartDownload = { url, filename, connections ->
                     viewModel.startDownload(url, filename, connections)
                 }
