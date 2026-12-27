@@ -396,39 +396,40 @@ async fn start_http_download(
             category: "docs".to_string(),
             last_modified: None,
         });
-        let resolved_name = filename.filter(|n| !n.trim().is_empty()).unwrap_or(meta.filename);
-        let save_dir = save_folder.unwrap_or_else(|| {
-            if !app_settings.default_download_dir.trim().is_empty() {
-                app_settings.default_download_dir.clone()
-            } else {
-                std::env::temp_dir().to_string_lossy().to_string()
-            }
-        });
-        let final_path = format!("{}/{}", save_dir.trim_end_matches(['/', '\\']), resolved_name);
+        let raw_name = downloader::sanitize_filename(
+            &filename.filter(|n| !n.trim().is_empty()).unwrap_or(meta.filename),
+        );
+        let save_dir = save_folder
+            .filter(|f| !f.trim().is_empty())
+            .unwrap_or_else(|| {
+                if !app_settings.default_download_dir.trim().is_empty() {
+                    app_settings.default_download_dir.clone()
+                } else {
+                    dirs_or_default_downloads()
+                }
+            });
+        let resolved_name = build_unique_filename(&save_dir, &raw_name);
+        let final_path = std::path::PathBuf::from(&save_dir)
+            .join(&resolved_name)
+            .to_string_lossy()
+            .to_string();
         let task_id = uuid::Uuid::new_v4().to_string();
-        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let task = DownloadTask {
             id: task_id.clone(),
             url: url.clone(),
             filename: resolved_name,
-            save_path: final_path.clone(),
+            save_path: final_path,
             total_bytes: meta.total_size.unwrap_or(0),
-            status: "downloading".to_string(),
-            category: "docs".to_string(),
+            status: "queued".to_string(),
+            category: meta.category,
             priority: priority.unwrap_or_else(|| "normal".to_string()),
+            queue_order: chrono::Utc::now().timestamp_millis(),
             chunk_count: 1,
-            is_resumable: false,
-            created_at: chrono::Utc::now().to_rfc3339(),
+            is_resumable: true,
+            created_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
             ..Default::default()
         };
-        state.tasks.write().await.insert(task_id.clone(), task.clone());
-        let app_c = app.clone();
-        let cf_c = cancel_flag.clone();
-        tauri::async_runtime::spawn(async move {
-            let _ = ftp_downloader::download_ftp_task(app_c, task, cf_c).await;
-        });
-        spawn_save_all_tasks(&app);
-        return Ok(task_id);
+        return queue::enqueue_download(app, state.inner().clone(), task).await;
     }
 
     let client = state.current_client().await;
@@ -870,6 +871,7 @@ async fn relink_http_download(
         if let Some(t) = tasks.get_mut(&task_id) {
             t.url = clean_url;
             t.custom_headers = headers;
+            t.last_modified = None;
             t.proxy = proxy;
             t.status = "paused".to_string();
             t.speed_bps = 0;
@@ -1126,15 +1128,21 @@ pub async fn start_http_download_inner(
         meta.filename.clone()
     };
 
-    let save_dir = save_folder.unwrap_or_else(|| {
-        if !app_settings.default_download_dir.trim().is_empty() {
-            app_settings.default_download_dir.clone()
-        } else {
-            std::env::temp_dir().to_string_lossy().to_string()
-        }
-    });
+    let save_dir = save_folder
+        .filter(|f| !f.trim().is_empty())
+        .unwrap_or_else(|| {
+            if !app_settings.default_download_dir.trim().is_empty() {
+                app_settings.default_download_dir.clone()
+            } else {
+                dirs_or_default_downloads()
+            }
+        });
 
-    let final_path = format!("{}/{}", save_dir.trim_end_matches(['/', '\\']), resolved_name);
+    let resolved_name = build_unique_filename(&save_dir, &resolved_name);
+    let final_path = std::path::PathBuf::from(&save_dir)
+        .join(&resolved_name)
+        .to_string_lossy()
+        .to_string();
     let task_id = uuid::Uuid::new_v4().to_string();
 
     let task = DownloadTask {
@@ -1190,10 +1198,21 @@ async fn save_app_settings(
     let mut normalized = new_settings;
     normalized.max_active_downloads = normalized.max_active_downloads.clamp(1, 10);
     normalized.default_connections = normalized.default_connections.clamp(1, 32);
+    if normalized.aria2_rpc_token.trim().is_empty() {
+        normalized.aria2_rpc_token = settings::generate_bridge_token();
+    }
     settings_state.save(normalized.clone()).await?;
     engine_state.apply_settings(&normalized).await;
     let _ = settings::apply_start_with_windows(normalized.start_with_windows);
     let _ = app.emit("app-settings-updated", normalized.clone());
+    if normalized.aria2_rpc_enabled
+        && !aria2_rpc::ARIA2_RPC_RUNNING.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        let app_rpc = app.clone();
+        tauri::async_runtime::spawn(async move {
+            aria2_rpc::start_aria2_rpc_server(app_rpc).await;
+        });
+    }
     queue::process_queue(&app).await;
     Ok(normalized)
 }
@@ -1717,7 +1736,7 @@ pub fn is_pair_request(first_line: &str) -> bool {
         Some(m) => m,
         None => return false,
     };
-    if !method.eq_ignore_ascii_case("POST") && !method.eq_ignore_ascii_case("GET") {
+    if !method.eq_ignore_ascii_case("POST") {
         return false;
     }
     let uri = match parts.next() {
@@ -2726,8 +2745,15 @@ pub fn run() {
                 // use the tray menu "Exit ZR Downloader" to quit). Minimize is a normal taskbar
                 // minimize and never goes to the tray. Popup windows (dl_*, ntf_*) close normally.
                 if window.label() == "main" {
-                    api.prevent_close();
-                    let _ = window.hide();
+                    let close_to_tray = window
+                        .app_handle()
+                        .try_state::<SettingsState>()
+                        .map(|s| s.get_blocking().close_to_tray)
+                        .unwrap_or(true);
+                    if close_to_tray {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
                 }
             }
         })
@@ -2948,6 +2974,11 @@ pub fn run() {
             let handle_rpc = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 aria2_rpc::start_aria2_rpc_server(handle_rpc).await;
+            });
+
+            let handle_torrents = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                torrent::restore_persisted_torrents(handle_torrents).await;
             });
 
             Ok(())

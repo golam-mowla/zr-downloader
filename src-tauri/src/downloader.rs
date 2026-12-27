@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::fs::{self, File, OpenOptions};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
 use tokio::task::JoinSet;
 
@@ -991,6 +991,81 @@ fn is_premature_chunk_eof(pos: u64, chunk_end: u64) -> bool {
     chunk_end > 0 && pos <= chunk_end
 }
 
+/// True when a partial response clearly belongs to a different file than the one this task started with.
+fn remote_file_changed(
+    saved_total: u64,
+    saved_last_modified: Option<&str>,
+    content_range: Option<&str>,
+    last_modified: Option<&str>,
+) -> bool {
+    let remote_total = content_range
+        .and_then(|cr| cr.rsplit('/').next())
+        .and_then(|t| t.trim().parse::<u64>().ok());
+    if saved_total > 0 && remote_total.is_some_and(|t| t != saved_total) {
+        return true;
+    }
+    matches!((saved_last_modified, last_modified), (Some(a), Some(b)) if a != b)
+}
+
+/// Joins downloaded chunk files into `target` atomically via `.zrjoin`, keeping all chunk files intact if anything fails.
+async fn assemble_parts<F, Fut>(
+    parts: &[PathBuf],
+    target: &Path,
+    mut on_part: F,
+) -> Result<(), String>
+where
+    F: FnMut(usize, usize) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    for part in parts {
+        fs::metadata(part)
+            .await
+            .map_err(|e| format!("Missing chunk file {}: {}", part.display(), e))?;
+    }
+    let Some(first) = parts.first() else {
+        return Err("No downloaded chunks to assemble".to_string());
+    };
+    let _ = fs::remove_file(target).await;
+
+    if parts.len() == 1 {
+        if fs::rename(first, target).await.is_err() {
+            fs::copy(first, target)
+                .await
+                .map_err(|e| format!("Could not save the file: {}", e))?;
+            let _ = fs::remove_file(first).await;
+        }
+        return Ok(());
+    }
+
+    let joining = target.with_file_name(format!(
+        "{}.zrjoin",
+        target.file_name().and_then(|n| n.to_str()).unwrap_or("download")
+    ));
+    let result: Result<(), String> = async {
+        let mut out = File::create(&joining).await.map_err(|e| e.to_string())?;
+        for (i, part) in parts.iter().enumerate() {
+            on_part(i + 1, parts.len()).await;
+            let mut input = File::open(part).await.map_err(|e| e.to_string())?;
+            tokio::io::copy(&mut input, &mut out)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        out.flush().await.map_err(|e| e.to_string())?;
+        drop(out);
+        fs::rename(&joining, target).await.map_err(|e| e.to_string())
+    }
+    .await;
+
+    if let Err(e) = result {
+        let _ = fs::remove_file(&joining).await;
+        return Err(format!("Could not assemble the file (chunks are kept): {}", e));
+    }
+    for part in parts {
+        let _ = fs::remove_file(part).await;
+    }
+    Ok(())
+}
+
 async fn run_chunk_worker(mut p: ChunkWorkerParams) -> Result<(), String> {
     let index = p.seg.index;
     let part_file_path = p.temp_dir.join(format!("chunk_{}.part", index));
@@ -1151,6 +1226,27 @@ async fn run_chunk_worker(mut p: ChunkWorkerParams) -> Result<(), String> {
                     }
                     return Err(format!("Chunk {} HTTP status {}", index, r.status()));
                 }
+                if r.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+                    let refreshed = *p.refresh_guard.lock().await;
+                    let saved = p
+                        .state
+                        .tasks
+                        .read()
+                        .await
+                        .get(&p.task_id)
+                        .map(|t| (t.total_bytes, t.last_modified.clone()));
+                    if let Some((total, lm)) = saved {
+                        let header = |n: &str| r.headers().get(n).and_then(|v| v.to_str().ok());
+                        if remote_file_changed(
+                            total,
+                            if refreshed { None } else { lm.as_deref() },
+                            header("content-range"),
+                            header("last-modified"),
+                        ) {
+                            return Err("The file on the server changed since this download started. Remove the task and add it again.".to_string());
+                        }
+                    }
+                }
                 r
             }
             Err(e) => {
@@ -1292,7 +1388,10 @@ async fn run_chunk_worker(mut p: ChunkWorkerParams) -> Result<(), String> {
             }
         }
 
-        let _ = writer.flush().await;
+        writer
+            .flush()
+            .await
+            .map_err(|e| format!("Disk write failed: {}", e))?;
 
         if !stream_interrupted {
             return Ok(());
@@ -1324,6 +1423,10 @@ pub async fn execute_multithreaded_download(
         let tasks = state.tasks.read().await;
         tasks.get(&task_id).cloned().ok_or("Task not found")?
     };
+
+    if task_snapshot.url.to_ascii_lowercase().starts_with("ftp://") {
+        return crate::ftp_downloader::execute_ftp_download(app, state, task_id).await;
+    }
 
     let url = task_snapshot.url.clone();
     let save_path = task_snapshot.save_path.clone();
@@ -1407,7 +1510,10 @@ pub async fn execute_multithreaded_download(
             .await
             .map_err(|e| e.to_string())?;
         if total_bytes > 0 {
-            let _ = dest_file.set_len(total_bytes).await;
+            dest_file
+                .set_len(total_bytes)
+                .await
+                .map_err(|e| format!("Could not reserve disk space: {}", e))?;
         }
         drop(dest_file);
     }
@@ -1860,6 +1966,43 @@ pub async fn execute_multithreaded_download(
 
     let _ = fs::remove_file(&state_file_path).await;
     if !low_disk_space {
+        let merge_need = {
+            state
+                .tasks
+                .read()
+                .await
+                .get(&task_id)
+                .map(|t| t.total_bytes)
+                .unwrap_or(total_bytes)
+        };
+        if merge_need > 0 {
+            if let Some(free) = crate::media::free_space_bytes(&target_parent) {
+                if free < merge_need {
+                    let err_msg = format!(
+                        "Not enough free disk space to assemble file (available: {}, required: {}). Chunks were kept.",
+                        format_speed(free).trim_end_matches("/s"),
+                        format_speed(merge_need).trim_end_matches("/s"),
+                    );
+                    let mut tasks = state.tasks.write().await;
+                    if let Some(t) = tasks.get_mut(&task_id) {
+                        t.status = "error".to_string();
+                        t.speed_bps = 0;
+                        t.speed_formatted = "0 B/s".to_string();
+                        t.eta_formatted = "--".to_string();
+                        t.error_message = Some(err_msg.clone());
+                        t.error_log = vec![err_msg.clone()];
+                        let _ = app.emit(
+                            "download-error",
+                            serde_json::json!({ "id": task_id, "error": err_msg, "errorLog": t.error_log }),
+                        );
+                        let _ = app.emit("download-progress", t.clone());
+                    }
+                    crate::spawn_save_all_tasks(&app);
+                    crate::queue::kick_queue(app);
+                    return Err(err_msg);
+                }
+            }
+        }
         {
             let mut tasks = state.tasks.write().await;
             if let Some(t) = tasks.get_mut(&task_id) {
@@ -1875,67 +2018,23 @@ pub async fn execute_multithreaded_download(
             let _ = fs::create_dir_all(parent).await;
         }
 
-        if final_segments.len() <= 1 {
-            let idx = final_segments.first().map(|s| s.index).unwrap_or(0);
-            let single_part = temp_dir.join(format!("chunk_{}.part", idx));
-            if single_part.exists() {
-                let _ = fs::remove_file(&target_dest).await;
-                if fs::rename(&single_part, &target_dest).await.is_err() {
-                    let _ = fs::copy(&single_part, &target_dest).await;
-                    let _ = fs::remove_file(&single_part).await;
+        let parts: Vec<PathBuf> = final_segments
+            .iter()
+            .map(|seg| temp_dir.join(format!("chunk_{}.part", seg.index)))
+            .collect();
+        assemble_parts(&parts, &target_dest, |done, total| {
+            let (state, app, task_id) = (&state, &app, &task_id);
+            async move {
+                let mut tasks = state.tasks.write().await;
+                if let Some(t) = tasks.get_mut(task_id) {
+                    t.status = "assembling".to_string();
+                    t.speed_formatted = format!("Merging part {}/{}", done, total);
+                    let _ = app.emit("download-progress", t.clone());
+                    let _ = app.emit("zr://progress", t.clone());
                 }
             }
-        } else {
-            let first_idx = final_segments[0].index;
-            let first_part = temp_dir.join(format!("chunk_{}.part", first_idx));
-            let _ = fs::remove_file(&target_dest).await;
-            let mut start_pos = 0usize;
-            if fs::rename(&first_part, &target_dest).await.is_ok() {
-                start_pos = 1;
-            }
-
-            let mut dest_file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&target_dest)
-                .await
-                .map_err(|e| e.to_string())?;
-
-            let mut merge_buf = vec![0u8; 8 * 1024 * 1024];
-            let seg_total = final_segments.len();
-
-            for (pos_idx, seg) in final_segments.iter().enumerate().skip(start_pos) {
-                {
-                    let mut tasks = state.tasks.write().await;
-                    if let Some(t) = tasks.get_mut(&task_id) {
-                        t.status = "assembling".to_string();
-                        t.speed_formatted = format!("Merging part {}/{}", pos_idx + 1, seg_total);
-                        let _ = app.emit("download-progress", t.clone());
-                        let _ = app.emit("zr://progress", t.clone());
-                    }
-                }
-
-                let part_file_path = temp_dir.join(format!("chunk_{}.part", seg.index));
-                if let Ok(mut part_file) = File::open(&part_file_path).await {
-                    loop {
-                        let n = part_file
-                            .read(&mut merge_buf)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        if n == 0 {
-                            break;
-                        }
-                        dest_file
-                            .write_all(&merge_buf[..n])
-                            .await
-                            .map_err(|e| e.to_string())?;
-                    }
-                    let _ = fs::remove_file(&part_file_path).await;
-                }
-            }
-            dest_file.flush().await.map_err(|e| e.to_string())?;
-            drop(dest_file);
-        }
+        })
+        .await?;
 
         let _ = fs::remove_dir_all(&temp_dir).await;
     }
@@ -2197,5 +2296,36 @@ mod tests {
             Some("text/html"),
             Some(3410)
         ));
+    }
+
+    #[test]
+    fn detects_changed_remote_file_on_resume() {
+        assert!(!remote_file_changed(100, Some("a"), Some("bytes 50-99/100"), Some("a")));
+        assert!(remote_file_changed(100, None, Some("bytes 50-119/120"), None));
+        assert!(remote_file_changed(100, Some("a"), Some("bytes 50-99/100"), Some("b")));
+        assert!(!remote_file_changed(0, None, Some("bytes 50-99/*"), Some("b")));
+    }
+
+    #[tokio::test]
+    async fn assembly_keeps_chunks_when_one_is_missing_or_target_fails() {
+        let dir = std::env::temp_dir().join(format!("zr_asm_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("chunk_0.part"), dir.join("chunk_1.part"));
+        std::fs::write(&a, b"hello ").unwrap();
+
+        let missing = assemble_parts(&[a.clone(), b.clone()], &dir.join("out"), |_, _| async {}).await;
+        assert!(missing.is_err() && a.exists());
+
+        std::fs::write(&b, b"world").unwrap();
+        let blocked = dir.join("blocked");
+        std::fs::create_dir(&blocked).unwrap();
+        let failed = assemble_parts(&[a.clone(), b.clone()], &blocked, |_, _| async {}).await;
+        assert!(failed.is_err() && a.exists() && b.exists());
+
+        let out = dir.join("out");
+        assemble_parts(&[a.clone(), b.clone()], &out, |_, _| async {}).await.unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"hello world");
+        assert!(!a.exists() && !b.exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

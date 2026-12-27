@@ -109,13 +109,14 @@ export const TorrentDetailsDrawer: React.FC<TorrentDetailsDrawerProps> = ({
             const clientName = p?.client_name || "BitTorrent Peer";
             const kind = p?.conn_kind ? String(p.conn_kind).toUpperCase() : "TCP";
             const isLive = p?.state === "live";
+            const peerPct = total > 0 && fetched > 0 ? Math.min(100, Math.round((fetched / total) * 100)) : 0;
             return {
               addr: addr || "Unknown",
               client: clientName,
               flags: `${kind} ${isLive ? "D" : ""}`.trim(),
-              down_speed: fetched > 0 ? formatBytes(fetched) : "0 B/s",
-              up_speed: up > 0 ? formatBytes(up) : "0 B/s",
-              progress: 100,
+              down_speed: fetched > 0 ? formatBytes(fetched) : "0 B",
+              up_speed: up > 0 ? formatBytes(up) : "0 B",
+              progress: peerPct,
             };
           });
           if (mappedPeers.length > 0) {
@@ -347,9 +348,9 @@ export const TorrentDetailsDrawer: React.FC<TorrentDetailsDrawerProps> = ({
                   <th className="pb-2 font-medium">IP : Port</th>
                   <th className="pb-2 font-medium">Client</th>
                   <th className="pb-2 font-medium">Flags</th>
-                  <th className="pb-2 font-medium">Progress</th>
-                  <th className="pb-2 font-medium">Down Speed</th>
-                  <th className="pb-2 font-medium">Up Speed</th>
+                  <th className="pb-2 font-medium">Peer Share</th>
+                  <th className="pb-2 font-medium">Downloaded</th>
+                  <th className="pb-2 font-medium">Uploaded</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zr/50 text-[12.5px]">
@@ -428,20 +429,28 @@ export const TorrentDetailsDrawer: React.FC<TorrentDetailsDrawerProps> = ({
             </div>
             {/* Visual Piece Block Grid */}
             <div className="p-3 rounded-lg border border-zr bg-slate-100 dark:bg-slate-900 flex flex-wrap gap-1 max-h-48 overflow-y-auto">
-              {Array.from({ length: Math.min(200, details?.num_pieces || 100) }).map((_, i) => {
-                const isDownloaded = details ? (i < (details.pieces_downloaded / details.num_pieces) * 200) : false;
-                return (
-                  <span
-                    key={i}
-                    className={`w-3 h-3 rounded-xs transition-colors ${
-                      isDownloaded
-                        ? "bg-emerald-500 shadow-xs"
-                        : "bg-slate-300 dark:bg-slate-700 hover:bg-slate-400"
-                    }`}
-                    title={`Piece #${i + 1}: ${isDownloaded ? "Verified" : "Pending"}`}
-                  />
-                );
-              })}
+              {(() => {
+                const blockCount = Math.min(200, details?.num_pieces || 100);
+                return Array.from({ length: blockCount }).map((_, i) => {
+                  const isDownloaded =
+                    piecesBitfield.length > 0
+                      ? piecesBitfield[Math.min(piecesBitfield.length - 1, Math.floor((i / blockCount) * piecesBitfield.length))] === 1
+                      : details
+                        ? i < (details.pieces_downloaded / Math.max(1, details.num_pieces)) * blockCount
+                        : false;
+                  return (
+                    <span
+                      key={i}
+                      className={`w-3 h-3 rounded-xs transition-colors ${
+                        isDownloaded
+                          ? "bg-emerald-500 shadow-xs"
+                          : "bg-slate-300 dark:bg-slate-700 hover:bg-slate-400"
+                      }`}
+                      title={`Piece #${i + 1}: ${isDownloaded ? "Verified" : "Pending"}`}
+                    />
+                  );
+                });
+              })()}
             </div>
           </div>
         )}

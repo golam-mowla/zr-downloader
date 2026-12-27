@@ -2,12 +2,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::Arc;
 use tauri::{AppHandle, Manager};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::downloader::EngineState;
+use crate::media::DownloadState;
 use crate::settings::SettingsState;
 
 pub static ARIA2_RPC_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -23,10 +23,39 @@ struct JsonRpcRequest {
     params: Vec<Value>,
 }
 
+fn is_allowed_rpc_origin(origin: Option<&str>) -> bool {
+    match origin {
+        None => false,
+        Some(o) => {
+            let ol = o.to_ascii_lowercase();
+            ol.starts_with("chrome-extension://")
+                || ol.starts_with("moz-extension://")
+                || ol == "http://tauri.localhost"
+                || ol == "https://tauri.localhost"
+                || ol == "tauri://localhost"
+        }
+    }
+}
+
+fn extract_header<'a>(head: &'a str, header_name: &str) -> Option<&'a str> {
+    for line in head.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(header_name) {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
+}
+
 pub async fn start_aria2_rpc_server(app_handle: AppHandle) {
-    let (enabled, port, token) = {
+    if ARIA2_RPC_RUNNING.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let (enabled, port) = {
         let settings = app_handle.state::<SettingsState>().get_blocking();
-        (settings.aria2_rpc_enabled, settings.aria2_rpc_port, settings.aria2_rpc_token.clone())
+        (settings.aria2_rpc_enabled, settings.aria2_rpc_port)
     };
 
     if !enabled {
@@ -49,90 +78,120 @@ pub async fn start_aria2_rpc_server(app_handle: AppHandle) {
         }
     };
 
-    let expected_token = Arc::new(token);
-
     loop {
         if let Ok((mut stream, _)) = listener.accept().await {
             let handle = app_handle.clone();
-            let token_ref = expected_token.clone();
 
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536];
-                let mut total_read = 0;
+                let read_result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    let mut data = Vec::with_capacity(4096);
+                    let mut chunk = [0u8; 4096];
+                    let mut body_needed: Option<usize> = None;
 
-                loop {
-                    match stream.read(&mut buf[total_read..]).await {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            total_read += n;
-                            if total_read > 4 && (&buf[..total_read]).windows(4).any(|w| w == b"\r\n\r\n") {
-                                break;
+                    loop {
+                        let n = stream.read(&mut chunk).await.ok()?;
+                        if n == 0 {
+                            break;
+                        }
+                        data.extend_from_slice(&chunk[..n]);
+                        if data.len() > 1024 * 1024 {
+                            return None;
+                        }
+                        if body_needed.is_none() {
+                            if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let head_str = String::from_utf8_lossy(&data[..pos]);
+                                let content_len = extract_header(&head_str, "content-length")
+                                    .and_then(|v| v.parse::<usize>().ok())
+                                    .unwrap_or(0);
+                                if content_len > 1024 * 1024 {
+                                    return None;
+                                }
+                                let body_so_far = data.len() - (pos + 4);
+                                if body_so_far >= content_len {
+                                    break;
+                                }
+                                body_needed = Some(pos + 4 + content_len);
                             }
-                            if total_read >= buf.len() {
+                        } else if let Some(target_len) = body_needed {
+                            if data.len() >= target_len {
                                 break;
                             }
                         }
-                        Err(_) => return,
                     }
-                }
+                    Some(data)
+                })
+                .await;
 
-                if total_read == 0 {
+                let data = match read_result {
+                    Ok(Some(d)) if !d.is_empty() => d,
+                    _ => return,
+                };
+
+                let (head_bytes, body_bytes) =
+                    match data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        Some(pos) => (&data[..pos], &data[pos + 4..]),
+                        None => (data.as_slice(), &[][..]),
+                    };
+
+                let head_str = String::from_utf8_lossy(head_bytes);
+                let first_line = head_str.lines().next().unwrap_or("");
+                let method = first_line.split_whitespace().next().unwrap_or("GET");
+                let origin = extract_header(&head_str, "origin");
+                let allowed_origin = is_allowed_rpc_origin(origin);
+
+                if method.eq_ignore_ascii_case("OPTIONS") {
+                    if allowed_origin {
+                        let resp = format!(
+                            "HTTP/1.1 204 No Content\r\n\
+Access-Control-Allow-Origin: {}\r\n\
+Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n\
+Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With\r\n\
+Vary: Origin\r\n\
+Content-Length: 0\r\n\
+Connection: close\r\n\r\n",
+                            origin.unwrap_or("")
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
                     return;
                 }
 
-                let req_str = String::from_utf8_lossy(&buf[..total_read]);
-                let (head, body) = match req_str.find("\r\n\r\n") {
-                    Some(idx) => (&req_str[..idx], &req_str[idx + 4..]),
-                    None => (req_str.as_ref(), ""),
-                };
-
-                let first_line = head.lines().next().unwrap_or("");
-                let mut parts = first_line.split_whitespace();
-                let method = parts.next().unwrap_or("GET");
-
-                if method == "OPTIONS" {
-                    let resp = "HTTP/1.1 200 OK\r\n\
-Access-Control-Allow-Origin: *\r\n\
-Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n\
-Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With\r\n\
-Content-Length: 0\r\n\
-Connection: close\r\n\r\n";
+                let current_settings = handle.state::<SettingsState>().get_blocking();
+                if !current_settings.aria2_rpc_enabled {
+                    let body = r#"{"jsonrpc":"2.0","id":null,"error":{"code":1,"message":"aria2 RPC disabled"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
                     let _ = stream.write_all(resp.as_bytes()).await;
                     return;
                 }
 
-                // If Content-Length is larger than read body, read remaining
-                let mut full_body = body.to_string();
-                let content_length: usize = head
-                    .lines()
-                    .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
-                    .and_then(|l| l.split(':').nth(1))
-                    .and_then(|l| l.trim().parse().ok())
-                    .unwrap_or(body.len());
-
-                if full_body.len() < content_length {
-                    let mut needed = content_length - full_body.len();
-                    let mut chunk = vec![0u8; 8192];
-                    while needed > 0 {
-                        match stream.read(&mut chunk).await {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                full_body.push_str(&String::from_utf8_lossy(&chunk[..n]));
-                                needed = needed.saturating_sub(n);
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                }
-
-                let resp_val = handle_rpc_body(&handle, &full_body, &token_ref).await;
+                let full_body = String::from_utf8_lossy(body_bytes);
+                let resp_val =
+                    handle_rpc_body(&handle, &full_body, &current_settings.aria2_rpc_token).await;
                 let resp_str = serde_json::to_string(&resp_val).unwrap_or_else(|_| "{}".to_string());
+
+                let cors_header = if allowed_origin {
+                    format!(
+                        "Access-Control-Allow-Origin: {}\r\nVary: Origin\r\n",
+                        origin.unwrap_or("")
+                    )
+                } else {
+                    String::new()
+                };
+
                 let resp_headers = format!(
                     "HTTP/1.1 200 OK\r\n\
 Content-Type: application/json\r\n\
-Access-Control-Allow-Origin: *\r\n\
-Content-Length: {}\r\n\
+{}Content-Length: {}\r\n\
 Connection: close\r\n\r\n",
+                    cors_header,
                     resp_str.len()
                 );
 
@@ -168,17 +227,35 @@ async fn handle_rpc_body(app: &AppHandle, body_str: &str, expected_token: &str) 
     })
 }
 
+async fn collect_all_tasks(app: &AppHandle) -> Vec<crate::downloader::DownloadTask> {
+    let mut map: HashMap<String, crate::downloader::DownloadTask> = HashMap::new();
+    let engine = app.state::<EngineState>();
+    {
+        let http_tasks = engine.tasks.read().await;
+        for (id, t) in http_tasks.iter() {
+            map.insert(id.clone(), t.clone());
+        }
+    }
+    let dl_state = app.state::<DownloadState>();
+    {
+        let media_tasks = dl_state.tasks.lock().unwrap();
+        for (id, t) in media_tasks.iter() {
+            map.insert(id.clone(), t.clone());
+        }
+    }
+    map.into_values().collect()
+}
+
 async fn process_single_rpc(app: &AppHandle, req: JsonRpcRequest, expected_token: &str) -> Value {
     let req_id = req.id.clone().unwrap_or(Value::Null);
 
-    // Parse token if configured
     let mut params = req.params;
     let mut has_token = false;
     if !params.is_empty() {
         if let Some(first_str) = params[0].as_str() {
             if let Some(tok) = first_str.strip_prefix("token:") {
                 has_token = true;
-                if !expected_token.is_empty() && tok != expected_token {
+                if expected_token.is_empty() || tok != expected_token {
                     return json!({
                         "jsonrpc": "2.0",
                         "id": req_id,
@@ -190,7 +267,7 @@ async fn process_single_rpc(app: &AppHandle, req: JsonRpcRequest, expected_token
         }
     }
 
-    if !expected_token.is_empty() && !has_token {
+    if !has_token {
         return json!({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -227,20 +304,19 @@ async fn process_single_rpc(app: &AppHandle, req: JsonRpcRequest, expected_token
         }),
 
         "aria2.getGlobalStat" => {
-            let engine = app.state::<EngineState>();
-            let tasks = engine.tasks.read().await;
+            let tasks = collect_all_tasks(app).await;
             let mut active_count = 0;
             let mut waiting_count = 0;
             let mut stopped_count = 0;
             let mut total_speed = 0u64;
 
-            for t in tasks.values() {
+            for t in &tasks {
                 match t.status.as_str() {
-                    "downloading" => {
+                    "downloading" | "assembling" | "connecting" => {
                         active_count += 1;
                         total_speed += t.speed_bps;
                     }
-                    "paused" | "queued" => waiting_count += 1,
+                    "paused" | "queued" | "interrupted" => waiting_count += 1,
                     _ => stopped_count += 1,
                 }
             }
@@ -294,7 +370,7 @@ async fn process_single_rpc(app: &AppHandle, req: JsonRpcRequest, expected_token
                 .and_then(|v| v.as_str())
                 .map(String::from);
 
-            let custom_headers: Option<HashMap<String, String>> = options
+            let mut headers_map: HashMap<String, String> = options
                 .and_then(|o| o.get("header"))
                 .and_then(|v| v.as_array())
                 .map(|arr| {
@@ -305,7 +381,31 @@ async fn process_single_rpc(app: &AppHandle, req: JsonRpcRequest, expected_token
                         }
                     }
                     hm
-                });
+                })
+                .unwrap_or_default();
+
+            if let Some(ref_val) = options.and_then(|o| o.get("referer")).and_then(|v| v.as_str()) {
+                if !ref_val.trim().is_empty() {
+                    headers_map
+                        .entry("Referer".to_string())
+                        .or_insert_with(|| ref_val.trim().to_string());
+                }
+            }
+            if let Some(ua_val) = options
+                .and_then(|o| o.get("user-agent"))
+                .and_then(|v| v.as_str())
+            {
+                if !ua_val.trim().is_empty() {
+                    headers_map
+                        .entry("User-Agent".to_string())
+                        .or_insert_with(|| ua_val.trim().to_string());
+                }
+            }
+            let custom_headers = if headers_map.is_empty() {
+                None
+            } else {
+                Some(headers_map)
+            };
 
             // Start HTTP download
             let engine = app.state::<EngineState>();
@@ -367,10 +467,9 @@ async fn process_single_rpc(app: &AppHandle, req: JsonRpcRequest, expected_token
 
         "aria2.tellStatus" => {
             let gid = params.first().and_then(|v| v.as_str()).unwrap_or("");
-            let engine = app.state::<EngineState>();
-            let tasks = engine.tasks.read().await;
+            let tasks = collect_all_tasks(app).await;
 
-            if let Some(t) = tasks.get(gid) {
+            if let Some(t) = tasks.iter().find(|t| t.id == gid) {
                 let status_val = task_to_aria2_status(t);
                 json!({
                     "jsonrpc": "2.0",
@@ -387,11 +486,10 @@ async fn process_single_rpc(app: &AppHandle, req: JsonRpcRequest, expected_token
         }
 
         "aria2.tellActive" => {
-            let engine = app.state::<EngineState>();
-            let tasks = engine.tasks.read().await;
+            let tasks = collect_all_tasks(app).await;
             let list: Vec<Value> = tasks
-                .values()
-                .filter(|t| t.status == "downloading")
+                .iter()
+                .filter(|t| matches!(t.status.as_str(), "downloading" | "assembling" | "connecting"))
                 .map(task_to_aria2_status)
                 .collect();
 
@@ -403,10 +501,9 @@ async fn process_single_rpc(app: &AppHandle, req: JsonRpcRequest, expected_token
         }
 
         "aria2.tellWaiting" => {
-            let engine = app.state::<EngineState>();
-            let tasks = engine.tasks.read().await;
+            let tasks = collect_all_tasks(app).await;
             let list: Vec<Value> = tasks
-                .values()
+                .iter()
                 .filter(|t| matches!(t.status.as_str(), "paused" | "queued" | "interrupted"))
                 .map(task_to_aria2_status)
                 .collect();
@@ -419,11 +516,15 @@ async fn process_single_rpc(app: &AppHandle, req: JsonRpcRequest, expected_token
         }
 
         "aria2.tellStopped" => {
-            let engine = app.state::<EngineState>();
-            let tasks = engine.tasks.read().await;
+            let tasks = collect_all_tasks(app).await;
             let list: Vec<Value> = tasks
-                .values()
-                .filter(|t| matches!(t.status.as_str(), "completed" | "completed_with_warning" | "error"))
+                .iter()
+                .filter(|t| {
+                    matches!(
+                        t.status.as_str(),
+                        "completed" | "completed_with_warning" | "error" | "cancelled"
+                    )
+                })
                 .map(task_to_aria2_status)
                 .collect();
 
@@ -447,7 +548,7 @@ async fn process_single_rpc(app: &AppHandle, req: JsonRpcRequest, expected_token
 
 fn task_to_aria2_status(t: &crate::downloader::DownloadTask) -> Value {
     let aria_status = match t.status.as_str() {
-        "downloading" => "active",
+        "downloading" | "assembling" | "connecting" => "active",
         "paused" | "interrupted" => "paused",
         "queued" => "waiting",
         "completed" | "completed_with_warning" => "complete",

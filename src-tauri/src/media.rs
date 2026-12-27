@@ -394,9 +394,7 @@ fn mark_task_completed_with_warning(
 }
 
 fn get_augmented_path() -> String {
-    // Computed once: scanning many directories on every command made the app feel slow/hung.
-    static AUG_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    AUG_PATH.get_or_init(compute_augmented_path).clone()
+    compute_augmented_path()
 }
 
 fn compute_augmented_path() -> String {
@@ -421,19 +419,12 @@ fn compute_augmented_path() -> String {
         extra_dirs.push(cwd.join("tools"));
     }
 
-    // 3. User Dedicated Tool Paths
-    extra_dirs.push(PathBuf::from(r"D:\00VideoEditing Tools\yt-dlp"));
-    extra_dirs.push(PathBuf::from(r"D:\00VideoEditing Tools\yt-dlp\bin"));
-    extra_dirs.push(PathBuf::from(r"D:\Antigravity\yt-dlp"));
-
     if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
         let local = PathBuf::from(&local_app_data);
         // App's own local managed bin directory
         extra_dirs.push(local.clone());
         extra_dirs.push(local.join("ZR Downloader").join("bin"));
         extra_dirs.push(local.join("ZR Downloader"));
-        extra_dirs.push(local.join("ZR Downloader").join("bin"));
-        extra_dirs.push(local.join("GM-Downloader").join("bin"));
         extra_dirs.push(local.join("Programs").join("yt-dlp"));
 
         // WinGet Links
@@ -5553,20 +5544,43 @@ pub async fn stop_and_save_live_recording(
 
     if let Ok(mut tasks_lock) = state.tasks.lock() {
         if let Some(t) = tasks_lock.get_mut(&task_id) {
+            let target_path = std::path::PathBuf::from(&t.save_path);
+            let ext = target_path.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+            let part_path = target_path.with_extension(format!("{}.part", ext));
+            if part_path.exists() && !target_path.exists() {
+                let remuxed = if let Some(ffmpeg) = ensure_ffmpeg_available() {
+                    let mut cmd = make_command_from_path(&ffmpeg.to_string_lossy());
+                    cmd.args([
+                        "-y",
+                        "-i",
+                        &part_path.to_string_lossy(),
+                        "-c",
+                        "copy",
+                        "-movflags",
+                        "+faststart",
+                        &target_path.to_string_lossy(),
+                    ]);
+                    cmd.output().map(|o| o.status.success()).unwrap_or(false)
+                } else {
+                    false
+                };
+                if remuxed && target_path.exists() {
+                    let _ = std::fs::remove_file(&part_path);
+                } else {
+                    let _ = std::fs::rename(&part_path, &target_path);
+                }
+            }
+
             t.status = "completed".to_string();
             t.percent = 100.0;
             t.speed_bps = 0;
             t.speed_formatted = "0 B/s".to_string();
             t.eta_formatted = "--".to_string();
-
-            let target_path = std::path::PathBuf::from(&t.save_path);
-            let part_path = target_path.with_extension(format!("{}.part", target_path.extension().and_then(|s| s.to_str()).unwrap_or("mp4")));
-            if part_path.exists() && !target_path.exists() {
-                let _ = std::fs::rename(&part_path, &target_path);
-            }
+            let _ = app.emit("download-progress", t.clone());
         }
     }
     crate::spawn_save_all_tasks(&app);
+    crate::queue::kick_queue(app);
     Ok(())
 }
 
@@ -6405,7 +6419,7 @@ pub async fn open_file(path: String) -> Result<(), String> {
                     let ep = entry.path();
                     if ep.is_file() {
                         if let Some(stem) = ep.file_stem().and_then(|s| s.to_str()) {
-                            if stem == file_stem || stem.starts_with(file_stem) {
+                            if stem == file_stem {
                                 return launch_file(&ep.to_string_lossy());
                             }
                         }
@@ -6829,7 +6843,7 @@ pub async fn install_app_update(_app: AppHandle, download_url: String) -> Result
 
         #[cfg(target_os = "windows")]
         {
-            let installer_path = temp_dir.join("GM-Downloader-Setup.exe");
+            let installer_path = temp_dir.join("ZR-Downloader-Setup.exe");
             let installer_str = installer_path.to_string_lossy().to_string();
 
             // Try curl.exe first
@@ -6840,10 +6854,12 @@ pub async fn install_app_update(_app: AppHandle, download_url: String) -> Result
             let success = match curl_res {
                 Ok(s) if s.success() => true,
                 _ => {
+                    let safe_url = download_url.replace('\'', "''");
+                    let safe_dest = installer_str.replace('\'', "''");
                     let ps_script = format!(
                         "$ProgressPreference = 'SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (New-Object System.Net.WebClient).DownloadFile('{}', '{}')",
-                        download_url,
-                        installer_str.replace('\\', "\\\\")
+                        safe_url,
+                        safe_dest
                     );
                     let mut cmd = Command::new("powershell");
                     cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]);
@@ -6866,7 +6882,7 @@ pub async fn install_app_update(_app: AppHandle, download_url: String) -> Result
 
         #[cfg(target_os = "macos")]
         {
-            let dest = temp_dir.join(format!("GM-Downloader-Update.{}", update_file_ext(&download_url, "dmg")));
+            let dest = temp_dir.join(format!("ZR-Downloader-Update.{}", update_file_ext(&download_url, "dmg")));
             let dest_str = dest.to_string_lossy().to_string();
             let status = Command::new("curl")
                 .args(["-L", "-f", "-o", &dest_str, &download_url])
@@ -6882,7 +6898,7 @@ pub async fn install_app_update(_app: AppHandle, download_url: String) -> Result
 
         #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         {
-            let dest = temp_dir.join("GM-Downloader-Linux.AppImage");
+            let dest = temp_dir.join("ZR-Downloader-Linux.AppImage");
             let dest_str = dest.to_string_lossy().to_string();
             let status = Command::new("curl")
                 .args(["-L", "-f", "-o", &dest_str, &download_url])
@@ -6899,37 +6915,6 @@ pub async fn install_app_update(_app: AppHandle, download_url: String) -> Result
     })
     .await
     .map_err(|e| format!("Task join error: {}", e))?
-}
-
-#[allow(dead_code)]
-fn decode_percent_encoded(input: &str) -> String {
-    let mut bytes = Vec::new();
-    let mut chars = input.bytes();
-    while let Some(b) = chars.next() {
-        if b == b'%' {
-            let h1 = chars.next();
-            let h2 = chars.next();
-            if let (Some(h1), Some(h2)) = (h1, h2) {
-                let hex_str = [h1, h2];
-                if let Ok(hex_str) = std::str::from_utf8(&hex_str) {
-                    if let Ok(val) = u8::from_str_radix(hex_str, 16) {
-                        bytes.push(val);
-                        continue;
-                    }
-                }
-                bytes.push(b'%');
-                bytes.push(h1);
-                bytes.push(h2);
-            } else {
-                bytes.push(b'%');
-            }
-        } else if b == b'+' {
-            bytes.push(b' ');
-        } else {
-            bytes.push(b);
-        }
-    }
-    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 #[cfg(test)]

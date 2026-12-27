@@ -9,6 +9,7 @@ export interface ChunkProgress {
 
 export type TaskStatus =
   | "queued"
+  | "connecting"
   | "downloading"
   | "assembling"
   | "seeding"
