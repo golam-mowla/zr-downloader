@@ -253,3 +253,9 @@
 - **Dead Code & Settings Cleanup**:
   - Deleted unused React components (`BatchTab.tsx`, `DownloadTab.tsx`, `Header.tsx`, `HistoryTab.tsx`, `IdmDownloadDialog.tsx`, `LogsTab.tsx`, `SettingsTab.tsx`, `UpdatesTab.tsx`), unused Capacitor leftovers (`capacitor.config.ts`, `android/app/capacitor.build.gradle`, `com/getcapacitor` test stubs, `@capacitor/*` dependencies), unused logo/PWA assets, stale `ci/` folder, and checked-in binary `zr-downloader-firefox.xpi`.
   - Removed unimplemented `minimize_to_tray` and `use_system_dns` toggles from `settings.rs`, `types.ts`, and `PreferencesModal.tsx`.
+
+
+## v2.0.2 Android APK Signing & Package Verification
+- **Keystore Validity & CI Verification (`.github/workflows/main.yml`, `android/app/build.gradle.kts`)**:
+  - Backdated signing certificate start date (`2020-01-01`) to eliminate `notBefore` clock/timezone rejection on Android devices.
+  - Added mandatory `apksigner verify --verbose --print-certs` and `aapt2 dump badging` verification in `build-android` before uploading or publishing release APKs.
