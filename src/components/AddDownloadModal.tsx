@@ -257,7 +257,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
         const dir = await invoke<string>("get_default_download_dir");
         if (dir) setSaveFolder(dir);
       } catch (err) {
-        setSaveFolder("D:\\Downloads");
+        setSaveFolder("");
       }
     };
     fetchDefaultDir();

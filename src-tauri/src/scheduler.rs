@@ -134,14 +134,6 @@ pub fn is_within_schedule(cfg: &SchedulerConfig, day_code: &str, minute_of_day: 
     if !cfg.enabled {
         return false;
     }
-    let day_allowed = cfg.days.is_empty()
-        || cfg
-            .days
-            .iter()
-            .any(|d| d.trim().eq_ignore_ascii_case(day_code));
-    if !day_allowed {
-        return false;
-    }
 
     let Some(start) = parse_hhmm(&cfg.start_time) else {
         return false;
@@ -150,15 +142,39 @@ pub fn is_within_schedule(cfg: &SchedulerConfig, day_code: &str, minute_of_day: 
         return false;
     };
 
+    let day_is_allowed = |code: &str| {
+        cfg.days.is_empty()
+            || cfg
+                .days
+                .iter()
+                .any(|d| d.trim().eq_ignore_ascii_case(code))
+    };
+
     if start == stop {
         // Equal start & stop means any time on allowed days triggers start-of-day.
-        return true;
+        return day_is_allowed(day_code);
     }
     if start < stop {
-        minute_of_day >= start && minute_of_day < stop
+        day_is_allowed(day_code) && minute_of_day >= start && minute_of_day < stop
     } else {
-        // Overnight window (e.g., 23:00 -> 06:00)
-        minute_of_day >= start || minute_of_day < stop
+        // Overnight window (e.g., 23:00 -> 06:00): after midnight belongs to the previous day's start.
+        if minute_of_day >= start {
+            day_is_allowed(day_code)
+        } else if minute_of_day < stop {
+            let prev = match day_code.trim().to_ascii_lowercase().as_str() {
+                "mon" => "Sun",
+                "tue" => "Mon",
+                "wed" => "Tue",
+                "thu" => "Wed",
+                "fri" => "Thu",
+                "sat" => "Fri",
+                "sun" => "Sat",
+                _ => day_code,
+            };
+            day_is_allowed(prev)
+        } else {
+            false
+        }
     }
 }
 
@@ -252,14 +268,19 @@ pub fn start_scheduler_loop(app: AppHandle) {
                 prev_in_window = None;
             }
 
-            // "When finished" monitor: fires once after active downloads drain to 0.
+            // "When finished" monitor: fires once after active downloads drain to 0, then resets to "none".
             let (active_count, queued_count) = crate::queue::count_active_and_queued(&app).await;
             if active_count > 0 {
                 saw_active_downloads = true;
             } else if saw_active_downloads && queued_count == 0 {
                 saw_active_downloads = false;
                 if cfg.when_finished != "none" {
-                    execute_when_finished_action(&app, &sched_state, &cfg.when_finished);
+                    let action = cfg.when_finished.clone();
+                    let mut reset_cfg = cfg.clone();
+                    reset_cfg.when_finished = "none".to_string();
+                    let _ = sched_state.save(reset_cfg.clone()).await;
+                    let _ = app.emit("scheduler-config-updated", reset_cfg);
+                    execute_when_finished_action(&app, &sched_state, &action);
                 }
             }
         }
@@ -294,11 +315,12 @@ mod tests {
         assert!(!is_within_schedule(&cfg, "Mon", 17 * 60));
         assert!(!is_within_schedule(&cfg, "Tue", 12 * 60));
 
-        // Overnight window 23:00 -> 06:00
+        // Overnight window 23:00 -> 06:00 on Mon means Mon 23:30 and Tue 02:00 match, not Mon 02:00
         cfg.start_time = "23:00".to_string();
         cfg.stop_time = "06:00".to_string();
         assert!(is_within_schedule(&cfg, "Mon", 23 * 60 + 30));
-        assert!(is_within_schedule(&cfg, "Mon", 2 * 60));
+        assert!(is_within_schedule(&cfg, "Tue", 2 * 60));
+        assert!(!is_within_schedule(&cfg, "Mon", 2 * 60));
         assert!(!is_within_schedule(&cfg, "Mon", 12 * 60));
 
         cfg.enabled = false;

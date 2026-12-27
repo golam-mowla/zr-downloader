@@ -209,3 +209,25 @@
   - Added `probe_url_with_options` carrying `cookies`, `user_agent`, `referer`, and `Accept-Encoding: identity`, plus `is_likely_interstitial_html_for_binary` to ignore small `text/html` probe responses on binary/video/archive files.
   - Updated `run_chunk_worker` to replace any stale probe `total_bytes` with the authoritative `GET` `Content-Length` (or clear it to `0`/Unknown if chunked) and calibrate `is_resumable`.
   - Guarded the monitor loop and frontend progress views (`App.tsx`, `DownloadTableView.tsx`, `DownloadItemCard.tsx`, `DownloadStatusDialog.tsx`) so downloaded bytes exceeding an underestimated total never lock the bar at `99.0%`.
+
+
+## Combined v2.0.0 Fixes & Hardening (ChatGPT + Gemini + Claude + v1.3.x)
+- **HTTP Chunked Resume, Assembly & Disk Safety (`downloader.rs`)**:
+  - Verified remote `ETag` and `Last-Modified` validators before HTTP `206 Partial Content` chunk resume (`remote_file_changed`), resetting stale partial chunks automatically if the server file changed.
+  - Upgraded multi-chunk assembly (`assemble_parts`) to stream through a staged `.zrjoin` temp file before atomic final placement, keeping chunk files intact if assembly fails or runs out of disk space, and enforcing strict `.flush().await` and `set_len()` error propagation.
+  - Added `ftp://` scheme dispatch in `execute_multithreaded_download` and pre-assembly free disk space checks.
+- **Resilient FTP Transfers (`ftp_downloader.rs`, `queue.rs`, `lib.rs`)**:
+  - Replaced manual FTP URL splitting with RFC-compliant `reqwest::Url::parse` (`parse_ftp_url` supporting IPv6, percent-decoded credentials/paths, filename sanitization, and category detection).
+  - Enforced 30s network timeouts (`FTP_TIMEOUT`), atomic `<dest>.zrpart` partial staging with `REST` resume, per-task token-bucket speed limiting, incomplete transfer size validation, and unified `EngineState` / queue integration.
+- **Scheduler, Queue & Post-Download Security (`scheduler.rs`, `queue.rs`, `settings.rs`)**:
+  - Fixed overnight schedule rollover evaluation in `is_within_schedule` (e.g., `23:00 -> 06:00` correctly matches early morning on the next day) and reset one-shot `when_finished` actions cleanly after triggering.
+  - Hydrated queued HTTP tasks on scheduled queue resume while skipping BitTorrent tasks, included `"assembling"`/`"connecting"` tasks in Pause All, and eliminated shell command injection in `run_program` post-download actions by spawning executables directly with parsed arguments instead of `cmd /C` / `sh -c`.
+- **aria2 JSON-RPC & Bridge Hardening (`aria2_rpc.rs`, `lib.rs`, `settings.rs`)**:
+  - Restricted aria2 RPC CORS origins to browser extension and Tauri webview origins (`is_allowed_rpc_origin`), added a double-start atomic guard (`ARIA2_RPC_RUNNING`), bounded incremental HTTP header/body reading (1 MB max, 3s timeout), live `SettingsState` token validation, and `referer`/`user-agent` option forwarding.
+  - Restricted local bridge `/pair` to `POST` requests from allowed extension origins, automatically started aria2 RPC when enabled in Preferences, added `build_unique_filename` collision avoidance in `lib.rs`, and respected `close_to_tray` on main window close.
+- **Media, Self-Updater & BitTorrent Persistence (`media.rs`, `torrent.rs`, `TorrentDetailsDrawer.tsx`, `lib.rs`, `App.tsx`)**:
+  - Removed hardcoded developer paths from `compute_augmented_path()` and standardized updater binary filenames (`ZR-Downloader-Setup.exe`, macOS/Linux) with safe PowerShell quote escaping.
+  - Remuxed live recordings cleanly via FFmpeg `-c copy -movflags +faststart` on stop, notified listeners, kicked the queue, and matched exact file stems on open.
+  - Restored persisted torrents at startup (`restore_persisted_torrents`), wired `SettingsState` proxy into all torrent commands, synced live torrent progress into `EngineState`, and updated `TorrentDetailsDrawer.tsx` peer columns and bitfield piece visualization.
+- **Browser Extension & Security Config (`browser-extension/`, `firefox-extension/`, `tauri.conf.json`, `LICENSE`)**:
+  - Fixed `sendBridgeOpen` 401 token-refresh retry for both GET and >7 KB POST payloads, capped passive media sniffer stream caches at 60 items per tab, ignored tiny `< 32 KB` non-binary thumbnails/documents during auto-interception, configured an explicit Tauri 2 CSP in `tauri.conf.json`, and added MIT `LICENSE`.

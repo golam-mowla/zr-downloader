@@ -114,47 +114,55 @@ async function sendBridgeOpen(payload) {
     const directParam = payload.isDirectFile ? `&isDirectFile=true` : "";
     const lowSpaceParam = payload.lowDiskSpace ? `&lowDiskSpace=true` : "";
     const formatParam = payload.formatId ? `&formatid=${encodeURIComponent(payload.formatId)}` : "";
-    const tokenParam = `&token=${encodeURIComponent(config.token)}`;
     const cookiesParam = payload.cookies ? `&cookies=${encodeURIComponent(payload.cookies)}` : "";
     const uaParam = payload.userAgent ? `&userAgent=${encodeURIComponent(payload.userAgent)}` : "";
+    const baseParams = `${filenameParam}${qualityParam}${autoParam}${torrentParam}${referrerParam}${containerParam}${directParam}${lowSpaceParam}${formatParam}${cookiesParam}${uaParam}`;
 
-    const fullGetUrl = `${config.url}/open?url=${encodeURIComponent(payload.url)}${filenameParam}${qualityParam}${autoParam}${torrentParam}${referrerParam}${containerParam}${directParam}${lowSpaceParam}${formatParam}${tokenParam}${cookiesParam}${uaParam}`;
-
-    const headers = {
-      "X-ZR-Token": config.token,
-    };
-
-    let resp;
-    if (fullGetUrl.length > 7000) {
-      resp = await fetch(`${config.url}/open`, {
-        method: "POST",
-        headers: {
-          ...headers,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          url: payload.url,
-          filename: payload.filename,
-          quality: payload.quality,
-          autoStart: Boolean(payload.autoStart),
-          isTorrent: Boolean(payload.isTorrent),
-          referrer: payload.referrer,
-          container: payload.container,
-          formatId: payload.formatId,
-          isDirectFile: Boolean(payload.isDirectFile),
-          lowDiskSpace: Boolean(payload.lowDiskSpace),
-          cookies: payload.cookies,
-          userAgent: payload.userAgent,
-          token: config.token,
-        }),
-        signal: controller.signal,
-      });
-    } else {
-      resp = await fetch(fullGetUrl, {
+    const doOpenFetch = async (tok) => {
+      const headers = {
+        "X-ZR-Token": tok,
+      };
+      const fullGetUrl = `${config.url}/open?url=${encodeURIComponent(payload.url)}${baseParams}&token=${encodeURIComponent(tok)}`;
+      if (fullGetUrl.length > 7000) {
+        return fetch(`${config.url}/open`, {
+          method: "POST",
+          headers: {
+            ...headers,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            url: payload.url,
+            filename: payload.filename,
+            quality: payload.quality,
+            autoStart: Boolean(payload.autoStart),
+            isTorrent: Boolean(payload.isTorrent),
+            referrer: payload.referrer,
+            container: payload.container,
+            formatId: payload.formatId,
+            isDirectFile: Boolean(payload.isDirectFile),
+            lowDiskSpace: Boolean(payload.lowDiskSpace),
+            cookies: payload.cookies,
+            userAgent: payload.userAgent,
+            token: tok,
+          }),
+          signal: controller.signal,
+        });
+      }
+      return fetch(fullGetUrl, {
         method: "GET",
         headers,
         signal: controller.signal,
       });
+    };
+
+    let resp = await doOpenFetch(config.token);
+
+    if (resp.status === 401) {
+      const freshToken = await autoPairBridge(config);
+      if (freshToken && freshToken !== config.token) {
+        config.token = freshToken;
+        resp = await doOpenFetch(freshToken);
+      }
     }
 
     clearTimeout(timeoutId);
@@ -162,16 +170,6 @@ async function sendBridgeOpen(payload) {
     if (resp.status === 200) {
       return { ok: true, status: 200 };
     } else if (resp.status === 401) {
-      const freshToken = await autoPairBridge(config);
-      if (freshToken && freshToken !== config.token) {
-        config.token = freshToken;
-        headers["X-ZR-Token"] = freshToken;
-        const retryUrl = `${config.url}/open?url=${encodeURIComponent(payload.url)}${filenameParam}${qualityParam}${autoParam}${torrentParam}${referrerParam}${containerParam}${directParam}${lowSpaceParam}${formatParam}&token=${encodeURIComponent(freshToken)}${cookiesParam}${uaParam}`;
-        const retryResp = await fetch(retryUrl, { method: "GET", headers });
-        if (retryResp.status === 200) {
-          return { ok: true, status: 200 };
-        }
-      }
       return { ok: false, reason: "unauthorized", status: 401 };
     } else {
       return { ok: false, reason: "error", status: resp.status };
@@ -357,6 +355,10 @@ if (chrome.webRequest && chrome.webRequest.onHeadersReceived) {
               isAudio,
               timestamp: Date.now(),
             };
+            if (streams.size >= 60) {
+              const oldestKey = streams.keys().next().value;
+              if (oldestKey !== undefined) streams.delete(oldestKey);
+            }
             streams.set(cleanUrl, streamInfo);
 
             // Notify content script on the tab
@@ -475,14 +477,21 @@ async function handleDownloadInterception(downloadItem, suggest) {
       mime === "application/x-7z-compressed" ||
       mime === "application/zip";
 
+    const isTinyNonBinary =
+      !isTorrent &&
+      totalBytes > 0 &&
+      totalBytes < 32 * 1024 &&
+      (isImageMime || isDocumentMime);
+
     const isInterceptable =
-      INTERCEPT_EXTENSIONS.has(ext) ||
-      isTorrent ||
-      isBigFile ||
-      isMediaMime ||
-      isImageMime ||
-      isDocumentMime ||
-      (isBinaryMime && ext && ext !== "html" && ext !== "htm");
+      !isTinyNonBinary &&
+      (INTERCEPT_EXTENSIONS.has(ext) ||
+        isTorrent ||
+        isBigFile ||
+        isMediaMime ||
+        isImageMime ||
+        isDocumentMime ||
+        (isBinaryMime && ext && ext !== "html" && ext !== "htm"));
 
     if (isInterceptable) {
       const storage = await chrome.storage.local.get(["interceptDownloads", "showNotifications"]);

@@ -43,6 +43,12 @@ jobs:
       - name: Install Frontend Dependencies
         run: npm ci
 
+      - name: Typecheck & Build Frontend
+        run: npm run build
+
+      - name: Check Rust Backend & Tests
+        run: cargo check --tests --locked --manifest-path src-tauri/Cargo.toml
+
       - name: Pre-populate NSIS Toolchain (Bypass CDN 504)
         shell: pwsh
         env:

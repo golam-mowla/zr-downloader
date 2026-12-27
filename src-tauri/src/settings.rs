@@ -383,6 +383,9 @@ impl AppSettings {
         if self.bridge_pair_token.trim().is_empty() {
             self.bridge_pair_token = generate_bridge_token();
         }
+        if self.aria2_rpc_token.trim().is_empty() {
+            self.aria2_rpc_token = generate_bridge_token();
+        }
         self
     }
 }
@@ -399,7 +402,8 @@ impl SettingsState {
             Some(path) => match std::fs::read_to_string(path) {
                 Ok(content) => match serde_json::from_str::<AppSettings>(&content) {
                     Ok(parsed) => {
-                        let token_was_empty = parsed.bridge_pair_token.trim().is_empty();
+                        let token_was_empty = parsed.bridge_pair_token.trim().is_empty()
+                            || parsed.aria2_rpc_token.trim().is_empty();
                         let sanitized = parsed.sanitized();
                         (sanitized, token_was_empty)
                     }
@@ -750,6 +754,35 @@ fn find_windows_defender_cli() -> Option<PathBuf> {
     None
 }
 
+fn split_program_args(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut quote_char = '"';
+    for ch in input.chars() {
+        if in_quotes {
+            if ch == quote_char {
+                in_quotes = false;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            in_quotes = true;
+            quote_char = ch;
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                args.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    args
+}
+
 pub fn execute_post_download_action(
     app: &AppHandle,
     task_id: &str,
@@ -779,24 +812,30 @@ pub fn execute_post_download_action(
                 return Some("Skipped post-download program (no executable configured)".to_string());
             }
             let file_str = file_path.to_string_lossy().to_string();
-            let expanded = if prog.contains("{file}") {
-                prog.replace("{file}", &format!("\"{}\"", file_str))
-            } else {
-                format!("\"{}\" \"{}\"", prog, file_str)
+            // Spawn executable directly without invoking a shell (prevents command injection via filenames).
+            let parts = split_program_args(prog);
+            let Some((exe, rest_args)) = parts.split_first() else {
+                return Some("Skipped post-download program (invalid command)".to_string());
             };
+            let mut final_args: Vec<String> = Vec::with_capacity(rest_args.len() + 1);
+            let mut replaced_placeholder = false;
+            for arg in rest_args {
+                if arg.contains("{file}") {
+                    final_args.push(arg.replace("{file}", &file_str));
+                    replaced_placeholder = true;
+                } else {
+                    final_args.push(arg.clone());
+                }
+            }
+            if !replaced_placeholder {
+                final_args.push(file_str);
+            }
+            let mut cmd = Command::new(exe);
+            cmd.args(&final_args);
             #[cfg(target_os = "windows")]
-            {
-                let mut cmd = Command::new("cmd");
-                cmd.args(["/C", &expanded]).creation_flags(CREATE_NO_WINDOW);
-                let _ = cmd.spawn();
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let _ = std::process::Command::new("sh")
-                    .args(["-c", &expanded])
-                    .spawn();
-            }
-            let msg = format!("Ran post-download command: {}", expanded);
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            let _ = cmd.spawn();
+            let msg = format!("Ran post-download program: {}", exe);
             let _ = app.emit(
                 "download-log",
                 serde_json::json!({ "id": task_id, "message": msg }),

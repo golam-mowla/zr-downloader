@@ -175,6 +175,9 @@ pub async fn remove_download(
         let cleanup = move || {
             let meta_path = downloader::sparse_meta_path_for(&task.save_path, &task.id);
             let _ = std::fs::remove_file(meta_path);
+            if task.url.to_ascii_lowercase().starts_with("ftp://") {
+                let _ = std::fs::remove_file(format!("{}.zrpart", task.save_path));
+            }
             if let Some(parent) = Path::new(&task.save_path).parent() {
                 let tmp_dir = parent.join(format!(".zr_tmp_{}", task.id));
                 if tmp_dir.exists() {
@@ -300,7 +303,38 @@ pub async fn process_queue(app: &AppHandle) {
             let app_c = app.clone();
             let state_c = eng.clone();
             tauri::async_runtime::spawn(async move {
-                let _ = downloader::execute_multithreaded_download(app_c.clone(), state_c, tid).await;
+                let is_ftp = {
+                    let tasks = state_c.tasks.read().await;
+                    tasks
+                        .get(&tid)
+                        .map(|t| t.url.to_ascii_lowercase().starts_with("ftp://"))
+                        .unwrap_or(false)
+                };
+                let res = if is_ftp {
+                    crate::ftp_downloader::execute_ftp_download(app_c.clone(), state_c.clone(), tid.clone()).await
+                } else {
+                    downloader::execute_multithreaded_download(app_c.clone(), state_c.clone(), tid.clone()).await
+                };
+                if let Err(err) = res {
+                    let mut tasks = state_c.tasks.write().await;
+                    if let Some(t) = tasks.get_mut(&tid) {
+                        if matches!(t.status.as_str(), "downloading" | "assembling" | "connecting") {
+                            t.status = "error".to_string();
+                            t.speed_bps = 0;
+                            t.speed_formatted = "0 B/s".to_string();
+                            t.eta_formatted = "--".to_string();
+                            t.error_message = Some(err.clone());
+                            crate::append_failure_log(&app_c, &tid, &t.filename, &t.url, &err, &[]);
+                            let _ = app_c.emit(
+                                "download-error",
+                                serde_json::json!({ "id": tid, "error": err }),
+                            );
+                            let _ = app_c.emit("download-progress", t.clone());
+                        }
+                    }
+                    drop(tasks);
+                    crate::spawn_save_all_tasks(&app_c);
+                }
                 kick_queue(app_c);
             });
         }
@@ -357,7 +391,10 @@ pub async fn pause_all_downloads(app: &AppHandle) {
         drop(controls);
         let mut tasks = eng.tasks.write().await;
         for t in tasks.values_mut() {
-            if matches!(t.status.as_str(), "downloading" | "queued" | "connecting") {
+            if matches!(
+                t.status.as_str(),
+                "downloading" | "queued" | "connecting" | "assembling"
+            ) {
                 t.status = "paused".to_string();
                 t.speed_bps = 0;
                 t.speed_formatted = "0 B/s".to_string();
@@ -371,7 +408,10 @@ pub async fn pause_all_downloads(app: &AppHandle) {
         let _ = crate::media::cancel_download(app.clone(), med.clone(), None).await;
         let mut tasks = med.tasks.lock().unwrap();
         for t in tasks.values_mut() {
-            if matches!(t.status.as_str(), "downloading" | "queued" | "connecting") {
+            if matches!(
+                t.status.as_str(),
+                "downloading" | "queued" | "connecting" | "assembling"
+            ) {
                 t.status = "paused".to_string();
                 t.speed_bps = 0;
                 t.speed_formatted = "0 B/s".to_string();
@@ -386,12 +426,22 @@ pub async fn pause_all_downloads(app: &AppHandle) {
 
 pub async fn resume_scheduled_queue(app: &AppHandle) {
     if let Some(eng) = app.try_state::<EngineState>() {
+        let mut to_resume: Vec<crate::downloader::DownloadTask> = {
+            let tasks = eng.tasks.read().await;
+            tasks
+                .values()
+                .filter(|t| t.status == "paused" && t.category != "torrents")
+                .cloned()
+                .collect()
+        };
+        for t in &mut to_resume {
+            downloader::hydrate_task_from_sparse_meta(t).await;
+            t.status = "queued".to_string();
+        }
         let mut tasks = eng.tasks.write().await;
-        for t in tasks.values_mut() {
-            if t.status == "paused" {
-                t.status = "queued".to_string();
-                let _ = app.emit("download-progress", t.clone());
-            }
+        for t in to_resume {
+            let _ = app.emit("download-progress", t.clone());
+            tasks.insert(t.id.clone(), t);
         }
     }
     if let Some(med) = app.try_state::<DownloadState>() {

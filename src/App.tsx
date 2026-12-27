@@ -86,7 +86,7 @@ export const App: React.FC = () => {
   const [isHelpOpen, setIsHelpOpen] = useState(false);
   const [helpInitialTab, setHelpInitialTab] = useState<"help" | "logs">("help");
   const [helpFocusedTaskId, setHelpFocusedTaskId] = useState<string | null>(null);
-  const [defaultDir, setDefaultDir] = useState("D:\\Downloads");
+  const [defaultDir, setDefaultDir] = useState("");
   const [bridgeOnline, setBridgeOnline] = useState(true);
   const [bridgePort, setBridgePort] = useState<number>(9666);
   const [speedLimitEnabled, setSpeedLimitEnabled] = useState(false);
@@ -873,7 +873,7 @@ export const App: React.FC = () => {
   const isTorrentTask = (task?: DownloadTask, id?: string) => {
     if (task?.category === "torrents") return true;
     const targetId = id || task?.id || "";
-    if (targetId.startsWith("torrent-") || targetId.startsWith("bt-") || targetId.length === 40) return true;
+    if (targetId.startsWith("torrent-") || targetId.startsWith("bt-") || /^[0-9a-f]{40}$/i.test(targetId)) return true;
     const u = (task?.url || "").toLowerCase();
     return u.startsWith("magnet:") || u.endsWith(".torrent");
   };
@@ -914,6 +914,7 @@ export const App: React.FC = () => {
 
   const handleResume = async (id: string) => {
     try {
+      notifiedRef.current.delete(id);
       const task = tasks.find((t) => t.id === id);
       setTasks((prev) =>
         prev.map((t) =>
@@ -1062,7 +1063,12 @@ export const App: React.FC = () => {
     });
     setTasks((prev) =>
       prev.map((t) =>
-        t.status === "downloading" || t.status === "queued" ? { ...t, status: "paused" } : t
+        t.status === "downloading" ||
+        t.status === "queued" ||
+        t.status === "connecting" ||
+        t.status === "assembling"
+          ? { ...t, status: "paused" }
+          : t
       )
     );
   };
