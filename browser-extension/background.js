@@ -111,9 +111,10 @@ async function sendBridgeOpen(payload) {
     const directParam = payload.isDirectFile ? `&isDirectFile=true` : "";
     const lowSpaceParam = payload.lowDiskSpace ? `&lowDiskSpace=true` : "";
     const formatParam = payload.formatId ? `&formatid=${encodeURIComponent(payload.formatId)}` : "";
+    const audioParam = payload.audioUrl ? `&audioUrl=${encodeURIComponent(payload.audioUrl)}` : "";
     const cookiesParam = payload.cookies ? `&cookies=${encodeURIComponent(payload.cookies)}` : "";
     const uaParam = payload.userAgent ? `&userAgent=${encodeURIComponent(payload.userAgent)}` : "";
-    const baseParams = `${filenameParam}${qualityParam}${autoParam}${torrentParam}${referrerParam}${containerParam}${directParam}${lowSpaceParam}${formatParam}${cookiesParam}${uaParam}`;
+    const baseParams = `${filenameParam}${qualityParam}${autoParam}${torrentParam}${referrerParam}${containerParam}${directParam}${lowSpaceParam}${formatParam}${audioParam}${cookiesParam}${uaParam}`;
 
     const doOpenFetch = async (tok) => {
       const headers = {
@@ -140,6 +141,7 @@ async function sendBridgeOpen(payload) {
             lowDiskSpace: Boolean(payload.lowDiskSpace),
             cookies: payload.cookies,
             userAgent: payload.userAgent,
+            audioUrl: payload.audioUrl,
             token: tok,
           }),
           signal: controller.signal,
@@ -266,7 +268,7 @@ if (chrome.webRequest && chrome.webRequest.onHeadersReceived) {
           }
           const streams = tabMediaStreams.get(tabId);
 
-          const isAudio =
+          let isAudio =
             contentType.startsWith("audio/") ||
             urlLower.includes("mime=audio") ||
             urlLower.includes("&audio=1") ||
@@ -275,35 +277,58 @@ if (chrome.webRequest && chrome.webRequest.onHeadersReceived) {
           let quality = "";
           let bitrateKbps = 0;
           let durationS = 0;
+          let videoId = "";
 
-          // Decode Instagram/Facebook efg metadata parameter if present
+          // Decode Instagram/Facebook efg metadata parameter if present (handles standard & URL-safe base64)
           try {
             const parsed = new URL(cleanUrl);
             const efg = parsed.searchParams.get("efg");
             if (efg) {
-              const meta = JSON.parse(atob(efg));
+              const b64 = efg.replace(/-/g, "+").replace(/_/g, "/");
+              const meta = JSON.parse(atob(b64));
               if (meta.bitrate) {
                 bitrateKbps = Math.round(meta.bitrate / 1000);
               }
               if (meta.duration_s) {
                 durationS = meta.duration_s;
               }
-              if (meta.vencode_tag) {
-                const tag = meta.vencode_tag.toLowerCase();
-                const m = tag.match(/(\d+)p/);
+              if (meta.video_id || meta.xpv_asset_id || meta.asset_id) {
+                videoId = String(meta.video_id || meta.xpv_asset_id || meta.asset_id);
+              }
+              const tagLower = String(meta.vencode_tag || "").toLowerCase();
+              const efgMime = String(meta.mime_type || "").toLowerCase();
+              if (
+                efgMime.startsWith("audio/") ||
+                tagLower.includes("audio") ||
+                tagLower.includes("heaac") ||
+                tagLower.includes("aac") ||
+                tagLower.includes("opus") ||
+                tagLower.includes("mp4a")
+              ) {
+                isAudio = true;
+              } else if (tagLower) {
+                const m = tagLower.match(/(\d{3,4})p/);
                 if (m) {
                   const h = parseInt(m[1], 10);
                   quality = h >= 720 ? `${h}p HD` : `${h}p`;
-                } else if (tag.includes("1080") || tag.includes("1920")) quality = "1080p HD";
-                else if (tag.includes("720") || tag.includes("1280")) quality = "720p HD";
-                else if (tag.includes("480")) quality = "480p";
-                else if (tag.includes("360")) quality = "360p";
+                } else if (tagLower.includes("2160") || tagLower.includes("4k")) quality = "2160p HD";
+                else if (tagLower.includes("1440") || tagLower.includes("2k")) quality = "1440p HD";
+                else if (tagLower.includes("1080") || tagLower.includes("1920")) quality = "1080p HD";
+                else if (tagLower.includes("720") || tagLower.includes("1280")) quality = "720p HD";
+                else if (tagLower.includes("540")) quality = "540p";
+                else if (tagLower.includes("480")) quality = "480p";
+                else if (tagLower.includes("360")) quality = "360p";
+                else if (tagLower.includes("240")) quality = "240p";
+                else if (tagLower.includes("sd")) quality = "SD";
+                else if (tagLower.includes("hd")) quality = "HD";
               }
             }
           } catch (e) {}
 
-          // Fallback quality based on bitrate
-          if (!quality && bitrateKbps > 0) {
+          // Fallback quality based on bitrate (only for video streams, never label audio as 360p)
+          if (isAudio) {
+            quality = "Audio Only";
+          } else if (!quality && bitrateKbps > 0) {
             if (bitrateKbps >= 1500) quality = "1080p HD";
             else if (bitrateKbps >= 600) quality = "720p HD";
             else if (bitrateKbps >= 350) quality = "480p";
@@ -335,6 +360,8 @@ if (chrome.webRequest && chrome.webRequest.onHeadersReceived) {
             }
             if (!existing.quality && quality) existing.quality = quality;
             if (!existing.bitrate && bitrateKbps) existing.bitrate = bitrateKbps;
+            if (!existing.duration && durationS) existing.duration = durationS;
+            if (!existing.videoId && videoId) existing.videoId = videoId;
           } else {
             // Skip tiny sub-100KB fragments if not a playlist or audio
             if (effectiveLength > 0 && effectiveLength < 100000 && !urlLower.includes(".m3u8") && !isAudio && details.url !== cleanUrl) {
@@ -349,6 +376,7 @@ if (chrome.webRequest && chrome.webRequest.onHeadersReceived) {
               quality: quality || (isAudio ? "Audio Only" : "HD Video"),
               bitrate: bitrateKbps,
               duration: durationS,
+              videoId,
               isAudio,
               timestamp: Date.now(),
             };
@@ -713,36 +741,43 @@ function canonicalizeFormatUrl(rawUrl) {
   } catch {}
   return rawUrl;
 }
-function getRealFormats(url) {
+function getRealFormats(url, referrer = "") {
   if (!url) return Promise.resolve(null);
   const key = canonicalizeFormatUrl(url);
   const hit = formatsCache.get(key);
   if (hit && Date.now() - hit.t < 10 * 60 * 1000) return hit.promise;
   const promise = (async () => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15000);
+    const isYtUrl = /youtube\.com|youtu\.be/i.test(key);
+    const timer = setTimeout(() => controller.abort(), isYtUrl ? 15000 : 45000);
     try {
       let config = await getBridgeConfig();
       if (!config.token) {
         config.token = await autoPairBridge(config);
       }
-      const headers = {};
-      if (config.token) {
-        headers["X-ZR-Token"] = config.token;
-      }
-      const tokenParam = config.token ? `&token=${encodeURIComponent(config.token)}` : "";
-      let res = await fetch(`${config.url}/formats?url=${encodeURIComponent(key)}${tokenParam}`, {
-        headers,
-        signal: controller.signal,
-      });
+      const cookies = (await getCookiesHeader(key)) || (referrer ? await getCookiesHeader(referrer) : "");
+      const userAgent = navigator.userAgent || "";
+      const doPostFormats = async (tok) => {
+        const headers = { "Content-Type": "application/json" };
+        if (tok) headers["X-ZR-Token"] = tok;
+        return fetch(`${config.url}/formats`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            url: key,
+            cookies,
+            userAgent,
+            referer: referrer || key,
+            token: tok || "",
+          }),
+          signal: controller.signal,
+        });
+      };
+      let res = await doPostFormats(config.token);
       if (res.status === 401) {
         const freshToken = await autoPairBridge(config);
         if (freshToken) {
-          headers["X-ZR-Token"] = freshToken;
-          res = await fetch(`${config.url}/formats?url=${encodeURIComponent(key)}&token=${encodeURIComponent(freshToken)}`, {
-            headers,
-            signal: controller.signal,
-          });
+          res = await doPostFormats(freshToken);
         }
       }
       if (!res.ok) throw new Error("formats " + res.status);
@@ -787,7 +822,7 @@ function launchProtocolUrl(protocolUrl) {
   } catch (e) {}
 }
 
-async function sendUrlToZr(mediaUrl, tabId, customFilename, quality, autoStart = false, isTorrent = false, referrer = "", container = "", isDirectFile = false, lowDiskSpace = false, formatId = "") {
+async function sendUrlToZr(mediaUrl, tabId, customFilename, quality, autoStart = false, isTorrent = false, referrer = "", container = "", isDirectFile = false, lowDiskSpace = false, formatId = "", audioUrl = "") {
   let cleanUrl = normalizeMediaUrl((mediaUrl || "").trim());
   if (!cleanUrl) return { success: false, reason: "error", message: "Missing URL" };
 
@@ -802,11 +837,13 @@ async function sendUrlToZr(mediaUrl, tabId, customFilename, quality, autoStart =
     } catch {}
   }
 
-  // Resolve Instagram reel/post page URL if direct video-only CDN URL was intercepted
+  // Only resolve Instagram/Facebook reel/post page URL when NOT downloading an explicit direct/muxed CDN stream
   if (
-    cleanUrl.includes("cdninstagram.com") ||
-    cleanUrl.includes("fbcdn.net") ||
-    (cleanUrl.includes("instagram.com") && cleanUrl.includes(".mp4"))
+    !isDirectFile &&
+    !audioUrl &&
+    (cleanUrl.includes("cdninstagram.com") ||
+      cleanUrl.includes("fbcdn.net") ||
+      (cleanUrl.includes("instagram.com") && cleanUrl.includes(".mp4")))
   ) {
     if (referrer && (referrer.includes("/reel/") || referrer.includes("/p/"))) {
       cleanUrl = referrer;
@@ -846,7 +883,7 @@ async function sendUrlToZr(mediaUrl, tabId, customFilename, quality, autoStart =
     } catch {}
   }
 
-  const cookies = await getCookiesHeader(cleanUrl);
+  const cookies = (await getCookiesHeader(cleanUrl)) || (referrer ? await getCookiesHeader(referrer) : "");
   const userAgent = navigator.userAgent || "";
 
   const payload = {
@@ -857,9 +894,10 @@ async function sendUrlToZr(mediaUrl, tabId, customFilename, quality, autoStart =
     isTorrent: Boolean(isTorrent),
     referrer: referrer || "",
     container: container || "",
-    isDirectFile: Boolean(isDirectFile),
+    isDirectFile: Boolean(isDirectFile) && !audioUrl,
     lowDiskSpace: Boolean(lowDiskSpace),
     formatId: formatId || "",
+    audioUrl: audioUrl || "",
     cookies,
     userAgent,
   };
@@ -922,13 +960,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       request.container || "",
       Boolean(request.isDirectFile),
       Boolean(request.lowDiskSpace),
-      request.formatId || ""
+      request.formatId || "",
+      request.audioUrl || ""
     ).then((res) => sendResponse(res));
     return true;
   }
 
   if (request.action === "GET_FORMATS") {
-    getRealFormats(request.url)
+    getRealFormats(request.url, request.referrer || "")
       .then((info) => sendResponse({ ok: Boolean(info), info }))
       .catch(() => sendResponse({ ok: false }));
     return true;

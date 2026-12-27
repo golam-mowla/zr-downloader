@@ -259,3 +259,13 @@
 - **Keystore Validity & CI Verification (`.github/workflows/main.yml`, `android/app/build.gradle.kts`)**:
   - Backdated signing certificate start date (`2020-01-01`) to eliminate `notBefore` clock/timezone rejection on Android devices.
   - Added mandatory `apksigner verify --verbose --print-certs` and `aapt2 dump badging` verification in `build-android` before uploading or publishing release APKs.
+
+## v2.0.3 Social Video (Facebook/Instagram) & Extension Grabber Fixes
+- **Browser & Firefox Extensions (`browser-extension/`, `firefox-extension/`, v3.8.2)**:
+  - Added `social-main-world.js` (MAIN-world React fiber/props extractor for Facebook & Instagram `videoFBID`/`videoID`/`videoId`/`hdUrl`/`sdUrl`/`video_versions`) and `media-target-utils.js` (`ZRMediaTargetUtils.resolveVideoPageUrl` canonical URL resolver rejecting homepage `/` and `/?_fb_noscript=1` and stripping tracking parameters).
+  - Updated `background.js` with URL-safe base64 `efg` decoding (`videoId`, `isAudio`, `2160p`/`1440p`/`540p`/`240p`), `audioUrl` dual-stream forwarding, `POST /formats` with cookies/UA/referer (45s timeout for non-YouTube URLs), referrer cookie fallback, and preserved `v2.0.1` clean `INTERCEPT_EXTENSIONS` and `icon128.png` notifications.
+  - Updated `content.js` with `filterMatchedSniffedStreams`, vertical/portrait `parseHeightFromStream` handling, DASH `pairedAudioUrl` muxing, React props stream discovery, truthful format status row, Unicode-safe title truncation (`90` chars), generic platform title filtering, and preserved `#zr-brand-icon`.
+  - Added `browser-extension/tests/media-target-utils.test.js` unit & manifest load-order tests.
+- **Desktop Backend & Frontend (`src-tauri/src/lib.rs`, `src-tauri/src/media.rs`, `src/App.tsx`)**:
+  - Extended `/formats` to support `POST /formats` with JSON `{url, cookies, userAgent, referer}` and authenticated `#auth` inspection cache keys; extended `/open` and `App.tsx` with `audioUrl` / `audioStreamUrl`.
+  - Added fast FFmpeg dual-stream `audio_stream_url` muxing with `Cookie`/`User-Agent`/`Referer` headers and Instagram `vid_sel+aud_sel` fallback formatting in `media.rs`.

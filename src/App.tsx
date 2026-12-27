@@ -588,8 +588,10 @@ export const App: React.FC = () => {
             : "";
 
         if (autoStart) {
+          const hasAudioMuxUrl = Boolean(raw.audioUrl && String(raw.audioUrl).trim());
           const isDirectFile =
-            raw.isDirectFile ||
+            !hasAudioMuxUrl &&
+            (raw.isDirectFile ||
             targetQuality?.toLowerCase() === "thumbnail" ||
             targetQuality?.toLowerCase() === "subtitle" ||
             ((lower.endsWith(".zip") ||
@@ -609,7 +611,7 @@ export const App: React.FC = () => {
               lower.endsWith(".vtt") ||
               lower.endsWith(".srt") ||
               lower.includes("timedtext")) &&
-              !targetQuality);
+              !targetQuality));
 
           if (isDirectFile) {
             handleAddDirectDownloadRef.current(
@@ -694,6 +696,7 @@ export const App: React.FC = () => {
               referer: effectiveReferer,
               cookies: effectiveCookies || undefined,
               userAgent: effectiveUserAgent || undefined,
+              audioStreamUrl: raw.audioUrl ? String(raw.audioUrl).trim() : undefined,
             });
           }
         } else {
@@ -1426,6 +1429,7 @@ export const App: React.FC = () => {
           authPassword: options.authPassword || "",
           cookies: options.cookies || null,
           userAgent: options.userAgent || null,
+          audioStreamUrl: options.audioStreamUrl || null,
           taskId,
           task_id: taskId,
         };
