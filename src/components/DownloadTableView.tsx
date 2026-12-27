@@ -343,8 +343,13 @@ export const DownloadTableView: React.FC<DownloadTableViewProps> = ({
                     {/* Progress Bar & Percent */}
                     <td className="py-2.5 px-3 border-b border-zr">
                       {(() => {
+                        const rowDownloaded = getDownloadedBytes(task);
+                        const rowTotal = getTotalBytes(task);
+                        const exceededStaleTotal = !isFileReady && rowTotal > 0 && rowDownloaded > rowTotal;
                         const displayPct = isCompleted
                           ? 100
+                          : exceededStaleTotal
+                          ? 0
                           : Math.min(99.0, Math.max(0, isError && task.percent >= 100 ? 99 : task.percent));
                         return (
                           <div className="space-y-1">

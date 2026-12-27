@@ -241,7 +241,7 @@ export const DownloadItemCard: React.FC<DownloadItemCardProps> = ({
                 : "bg-blue-600 dark:bg-blue-400"
             }`}
             style={{
-              width: `${isCompleted ? 100 : Math.min(99.0, Math.max(0, isError && task.percent >= 100 ? 99 : task.percent))}%`,
+              width: `${isCompleted ? 100 : (!isFileReady && total > 0 && downloaded > total) ? 0 : Math.min(99.0, Math.max(0, isError && task.percent >= 100 ? 99 : task.percent))}%`,
             }}
           />
         </div>
@@ -250,7 +250,7 @@ export const DownloadItemCard: React.FC<DownloadItemCardProps> = ({
         <div className="flex items-center justify-between text-[13px] tabular-nums font-sans">
           <div className="flex items-center space-x-2 text-zr-secondary">
             <span className="font-semibold text-zr-primary">
-              {(isCompleted ? 100 : Math.min(99.0, Math.max(0, isError && task.percent >= 100 ? 99 : task.percent))).toFixed(1)}%
+              {(isCompleted ? 100 : (!isFileReady && total > 0 && downloaded > total) ? 0 : Math.min(99.0, Math.max(0, isError && task.percent >= 100 ? 99 : task.percent))).toFixed(1)}%
             </span>
             <span>&bull;</span>
             <span>

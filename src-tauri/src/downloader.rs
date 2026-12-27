@@ -467,8 +467,31 @@ pub fn truncate_stem_for_folder(save_folder: &str, stem: &str, reserved_suffix_c
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ProbeOptions<'a> {
+    pub basic_auth: Option<(&'a str, &'a str)>,
+    pub referer: Option<&'a str>,
+    pub user_agent: Option<&'a str>,
+    pub cookies: Option<&'a str>,
+}
+
+pub fn is_likely_interstitial_html_for_binary(url: &str, content_type: Option<&str>, size: Option<u64>) -> bool {
+    let ct = content_type.unwrap_or("").to_lowercase();
+    if !ct.contains("text/html") && !ct.contains("application/xhtml") {
+        return false;
+    }
+    let path_low = url.split('?').next().unwrap_or("").to_lowercase();
+    let binary_exts = [
+        ".mkv", ".mp4", ".webm", ".avi", ".mov", ".flv", ".wmv", ".mp3", ".m4a", ".flac",
+        ".zip", ".rar", ".7z", ".tar", ".gz", ".xz", ".iso", ".exe", ".msi", ".dmg",
+        ".apk", ".bin", ".pdf", ".img",
+    ];
+    let looks_binary = binary_exts.iter().any(|ext| path_low.ends_with(ext));
+    looks_binary && size.map(|s| s < 512 * 1024).unwrap_or(true)
+}
+
 pub async fn probe_url(client: &reqwest::Client, url: &str) -> Result<UrlMetadata, String> {
-    probe_url_with_auth(client, url, None).await
+    probe_url_with_options(client, url, ProbeOptions::default()).await
 }
 
 pub async fn probe_url_with_auth(
@@ -476,29 +499,64 @@ pub async fn probe_url_with_auth(
     url: &str,
     basic_auth: Option<(&str, &str)>,
 ) -> Result<UrlMetadata, String> {
-    const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    probe_url_with_options(
+        client,
+        url,
+        ProbeOptions {
+            basic_auth,
+            ..Default::default()
+        },
+    )
+    .await
+}
 
-    let mut referer = String::new();
-    if url.contains("safefilehosting.com") {
-        referer = "https://igetintopc.com/".to_string();
-    } else if let Ok(parsed) = reqwest::Url::parse(url) {
-        if let Some(host) = parsed.host_str() {
-            referer = format!("{}://{}/", parsed.scheme(), host);
+pub async fn probe_url_with_options(
+    client: &reqwest::Client,
+    url: &str,
+    opts: ProbeOptions<'_>,
+) -> Result<UrlMetadata, String> {
+    const DEFAULT_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    let active_ua = opts
+        .user_agent
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_BROWSER_UA);
+
+    let mut referer = opts
+        .referer
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_default();
+    if referer.is_empty() {
+        if url.contains("safefilehosting.com") {
+            referer = "https://igetintopc.com/".to_string();
+        } else if let Ok(parsed) = reqwest::Url::parse(url) {
+            if let Some(host) = parsed.host_str() {
+                referer = format!("{}://{}/", parsed.scheme(), host);
+            }
         }
     }
+
+    let cookies_hdr = opts.cookies.map(str::trim).filter(|s| !s.is_empty());
 
     // Fast probe: send Range: bytes=0-0 first (IDM method).
     let mut range_req = client
         .get(url)
-        .header(USER_AGENT, BROWSER_UA)
+        .header(USER_AGENT, active_ua)
         .header(RANGE, "bytes=0-0")
         .header("Accept", "*/*")
+        .header("Accept-Encoding", "identity")
         .header("Connection", "keep-alive")
         .timeout(Duration::from_secs(6));
     if !referer.is_empty() {
         range_req = range_req.header("Referer", &referer);
     }
-    if let Some((u, p)) = basic_auth {
+    if let Some(c) = cookies_hdr {
+        range_req = range_req.header("Cookie", c);
+    }
+    if let Some((u, p)) = opts.basic_auth {
         range_req = range_req.basic_auth(u, Some(p));
     }
 
@@ -509,13 +567,17 @@ pub async fn probe_url_with_auth(
         _ => {
             let mut head_req = client
                 .head(url)
-                .header(USER_AGENT, BROWSER_UA)
+                .header(USER_AGENT, active_ua)
                 .header("Accept", "*/*")
+                .header("Accept-Encoding", "identity")
                 .timeout(Duration::from_secs(4));
             if !referer.is_empty() {
                 head_req = head_req.header("Referer", &referer);
             }
-            if let Some((u, p)) = basic_auth {
+            if let Some(c) = cookies_hdr {
+                head_req = head_req.header("Cookie", c);
+            }
+            if let Some((u, p)) = opts.basic_auth {
                 head_req = head_req.basic_auth(u, Some(p));
             }
 
@@ -524,13 +586,17 @@ pub async fn probe_url_with_auth(
                 _ => {
                     let mut get_req = client
                         .get(url)
-                        .header(USER_AGENT, BROWSER_UA)
+                        .header(USER_AGENT, active_ua)
                         .header("Accept", "*/*")
+                        .header("Accept-Encoding", "identity")
                         .timeout(Duration::from_secs(6));
                     if !referer.is_empty() {
                         get_req = get_req.header("Referer", &referer);
                     }
-                    if let Some((u, p)) = basic_auth {
+                    if let Some(c) = cookies_hdr {
+                        get_req = get_req.header("Cookie", c);
+                    }
+                    if let Some((u, p)) = opts.basic_auth {
                         get_req = get_req.basic_auth(u, Some(p));
                     }
                     get_req
@@ -551,7 +617,7 @@ pub async fn probe_url_with_auth(
 
     let headers = resp.headers();
 
-    let supports_ranges = if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+    let mut supports_ranges = if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
         true
     } else if let Some(val) = headers.get(ACCEPT_RANGES) {
         val.to_str().unwrap_or("").to_lowercase().contains("bytes")
@@ -584,6 +650,11 @@ pub async fn probe_url_with_auth(
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+
+    if is_likely_interstitial_html_for_binary(url, content_type.as_deref(), total_size) {
+        total_size = None;
+        supports_ranges = false;
+    }
 
     let mut filename = String::new();
 
@@ -1095,20 +1166,43 @@ async fn run_chunk_worker(mut p: ChunkWorkerParams) -> Result<(), String> {
             }
         };
 
-        if let Some(cl) = resp.content_length() {
-            if cl > 0 {
-                let mut tasks = p.state.tasks.write().await;
-                if let Some(t) = tasks.get_mut(&p.task_id) {
-                    if t.total_bytes == 0 {
-                        t.total_bytes = cl;
-                        if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
-                            || resp.headers().contains_key(ACCEPT_RANGES)
-                        {
-                            t.is_resumable = true;
-                        }
-                        let _ = p.app.emit("download-progress", t.clone());
-                        let _ = p.app.emit("zr://progress", t.clone());
-                    }
+        let authoritative_len = resp.content_length().filter(|&cl| cl > 0);
+        let is_single_open_stream = !p.multi_or_resumed && chunk_start == 0 && chunk_end == 0;
+        if let Some(cl) = authoritative_len {
+            let mut tasks = p.state.tasks.write().await;
+            if let Some(t) = tasks.get_mut(&p.task_id) {
+                let changed = if is_single_open_stream {
+                    t.total_bytes != cl
+                } else {
+                    t.total_bytes == 0
+                };
+                if changed {
+                    t.total_bytes = cl;
+                }
+                if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                    || resp
+                        .headers()
+                        .get(ACCEPT_RANGES)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_ascii_lowercase().contains("bytes"))
+                        .unwrap_or(false)
+                {
+                    t.is_resumable = true;
+                }
+                if changed {
+                    let _ = p.app.emit("download-progress", t.clone());
+                    let _ = p.app.emit("zr://progress", t.clone());
+                }
+            }
+        } else if is_single_open_stream {
+            // Chunked stream without Content-Length: clear any bogus tiny probe total_bytes.
+            let mut tasks = p.state.tasks.write().await;
+            if let Some(t) = tasks.get_mut(&p.task_id) {
+                if t.total_bytes > 0 {
+                    t.total_bytes = 0;
+                    t.percent = 0.0;
+                    let _ = p.app.emit("download-progress", t.clone());
+                    let _ = p.app.emit("zr://progress", t.clone());
                 }
             }
         }
@@ -1581,11 +1675,17 @@ pub async fn execute_multithreaded_download(
                     let mut tasks = monitor_state.tasks.write().await;
                     if let Some(t) = tasks.get_mut(&progress_task_id) {
                         t.downloaded_bytes = current_downloaded;
-                        t.percent = if t.total_bytes > 0 {
-                            ((current_downloaded as f64 / t.total_bytes as f64) * 100.0).min(100.0)
+                        if t.total_bytes > 0 && current_downloaded > t.total_bytes {
+                            // Downloaded bytes already passed a stale/wrong total_bytes -> treat total as unknown rather than jumping to 99%.
+                            t.total_bytes = 0;
+                            t.percent = 0.0;
                         } else {
-                            0.0
-                        };
+                            t.percent = if t.total_bytes > 0 {
+                                ((current_downloaded as f64 / t.total_bytes as f64) * 100.0).min(100.0)
+                            } else {
+                                0.0
+                            };
+                        }
                         t.speed_bps = speed;
                         t.speed_formatted = format_speed(speed);
                         t.speed_history = speed_window.clone();
@@ -1873,13 +1973,22 @@ pub async fn execute_multithreaded_download(
         }
     }
 
+    let expected_total = {
+        state
+            .tasks
+            .read()
+            .await
+            .get(&task_id)
+            .map(|t| t.total_bytes)
+            .unwrap_or(total_bytes)
+    };
     let final_size_meta = tokio::fs::metadata(&final_path).await.ok().map(|m| m.len());
-    if total_bytes > 0 {
+    if expected_total > 0 {
         if let Some(actual_len) = final_size_meta {
-            if actual_len < total_bytes {
+            if actual_len < expected_total {
                 let err_msg = format!(
                     "Incomplete download: received {} bytes of {} expected. Please Resume or retry.",
-                    actual_len, total_bytes
+                    actual_len, expected_total
                 );
                 let log_lines = vec![err_msg.clone(), format!("URL: {}", url)];
                 let mut tasks = state.tasks.write().await;
@@ -2069,5 +2178,24 @@ mod tests {
         assert!(is_premature_chunk_eof(999, 999));
         assert!(!is_premature_chunk_eof(1000, 999));
         assert!(!is_premature_chunk_eof(500, 0));
+    }
+
+    #[test]
+    fn interstitial_html_probe_for_binary_file_is_ignored() {
+        assert!(is_likely_interstitial_html_for_binary(
+            "https://store3.gofile.io/download/web/abc/Movie.mkv",
+            Some("text/html; charset=utf-8"),
+            Some(3410)
+        ));
+        assert!(!is_likely_interstitial_html_for_binary(
+            "https://store3.gofile.io/download/web/abc/Movie.mkv",
+            Some("video/x-matroska"),
+            Some(1_800_000_000)
+        ));
+        assert!(!is_likely_interstitial_html_for_binary(
+            "https://example.com/page.html",
+            Some("text/html"),
+            Some(3410)
+        ));
     }
 }

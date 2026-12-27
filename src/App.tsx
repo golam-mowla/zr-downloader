@@ -370,14 +370,19 @@ export const App: React.FC = () => {
               ? [...prevHistory, { time: timeStr, speedKb }].slice(-25)
               : prevHistory;
 
+            const effectiveTotal =
+              totalBytes === 0 && (current.total_bytes || current.totalBytes || 0) > 0 && downloadedBytes > (current.total_bytes || current.totalBytes || 0)
+                ? 0
+                : (totalBytes || current.total_bytes || current.totalBytes || 0);
+
             next[index] = {
               ...current,
               ...updated,
               percent: (updated.percent !== undefined && updated.percent !== null) ? Number(updated.percent) : current.percent,
               downloaded_bytes: downloadedBytes || current.downloaded_bytes || 0,
               downloadedBytes: downloadedBytes || current.downloadedBytes || 0,
-              total_bytes: totalBytes || current.total_bytes || current.totalBytes || 0,
-              totalBytes: totalBytes || current.total_bytes || current.totalBytes || 0,
+              total_bytes: effectiveTotal,
+              totalBytes: effectiveTotal,
               is_resumable: isResumable || current.is_resumable || current.isResumable || false,
               isResumable: isResumable || current.isResumable || current.is_resumable || false,
               speed_bytes_per_sec: speedBps,

@@ -446,7 +446,18 @@ async fn start_http_download(
         .as_deref()
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
-    let meta = match downloader::probe_url_with_auth(&client, &url, auth_ref).await {
+    let meta = match downloader::probe_url_with_options(
+        &client,
+        &url,
+        downloader::ProbeOptions {
+            basic_auth: auth_ref,
+            referer: origin_page_url.as_deref(),
+            user_agent: user_agent.as_deref(),
+            cookies: cookies.as_deref(),
+        },
+    )
+    .await
+    {
         Ok(m) => m,
         Err(e) => {
             // A definite "gone / not found / unauthorized" answer means there is nothing to

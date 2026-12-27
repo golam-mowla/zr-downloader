@@ -199,3 +199,13 @@
   - Honored `options.use_aria2c` strictly rather than forcing `aria2c` onto non-YouTube video platforms when disabled.
 - **Windows `yt-dlp.exe` Update `Access is denied (os error 5)` Fix (`media.rs`)**:
   - Updated `replace_from_part()` to move a locked/running destination binary aside (`*.old.<ts>`) via NTFS rename before placing the newly downloaded binary, cleaning up `*.old*` backups automatically.
+
+
+## HTTP Probe Auth / Interstitial Size & Instant 99% Bug Fix (v1.3.1)
+- **Root Cause (`downloader.rs`, `lib.rs`, `App.tsx`)**:
+  - `start_http_download` called `probe_url_with_auth` without forwarding browser `cookies`, `userAgent`, `referer`, or `Accept-Encoding: identity`. Authenticated file hosts (such as Gofile) returned a tiny ~3.3 KB unauthenticated HTML/interstitial response (`supports_ranges = false`), setting `total_bytes = 3.33 KB`.
+  - Meanwhile `run_chunk_worker` downloaded the real multi-GB file (sending cookies/referer) but only updated `t.total_bytes` when `t.total_bytes == 0`, leaving `total_bytes` stuck at `3.33 KB` so `downloaded_bytes / total_bytes` immediately hit `99.0%`.
+- **Fix**:
+  - Added `probe_url_with_options` carrying `cookies`, `user_agent`, `referer`, and `Accept-Encoding: identity`, plus `is_likely_interstitial_html_for_binary` to ignore small `text/html` probe responses on binary/video/archive files.
+  - Updated `run_chunk_worker` to replace any stale probe `total_bytes` with the authoritative `GET` `Content-Length` (or clear it to `0`/Unknown if chunked) and calibrate `is_resumable`.
+  - Guarded the monitor loop and frontend progress views (`App.tsx`, `DownloadTableView.tsx`, `DownloadItemCard.tsx`, `DownloadStatusDialog.tsx`) so downloaded bytes exceeding an underestimated total never lock the bar at `99.0%`.
