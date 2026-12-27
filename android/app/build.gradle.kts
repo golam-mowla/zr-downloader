@@ -15,8 +15,8 @@ android {
         applicationId = "com.golammowla.zrdownloader"
         minSdk = 24
         targetSdk = 35
-        versionCode = 21
-        versionName = "1.2.48"
+        versionCode = 23
+        versionName = "2.0.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -27,16 +27,34 @@ android {
         }
     }
 
+    val releaseKeystorePath = System.getenv("ZR_KEYSTORE_PATH")
+        ?: (project.findProperty("ZR_KEYSTORE_PATH") as String?)
+    val releaseKeystorePassword = System.getenv("ZR_KEYSTORE_PASSWORD")
+        ?: (project.findProperty("ZR_KEYSTORE_PASSWORD") as String?)
+    val releaseKeyAlias = System.getenv("ZR_KEY_ALIAS")
+        ?: (project.findProperty("ZR_KEY_ALIAS") as String?)
+        ?: "zrdownloader"
+    val releaseKeyPassword = System.getenv("ZR_KEY_PASSWORD")
+        ?: (project.findProperty("ZR_KEY_PASSWORD") as String?)
+    val releaseKeystoreFile = releaseKeystorePath
+        ?.takeIf { it.isNotBlank() }
+        ?.let { file(it) }
+    val hasReleaseSigning = releaseKeystoreFile != null &&
+        releaseKeystoreFile.exists() &&
+        !releaseKeystorePassword.isNullOrBlank() &&
+        !releaseKeyPassword.isNullOrBlank()
+
     signingConfigs {
-        create("release") {
-            storeFile = file("release.keystore")
-            // Set ZR_KEYSTORE_PASSWORD / ZR_KEY_PASSWORD (env var or gradle property) in CI and rotate the key.
-            storePassword = System.getenv("ZR_KEYSTORE_PASSWORD") ?: (project.findProperty("ZR_KEYSTORE_PASSWORD") as String?) ?: "zrdownloader123"
-            keyAlias = "zrdownloader"
-            keyPassword = System.getenv("ZR_KEY_PASSWORD") ?: (project.findProperty("ZR_KEY_PASSWORD") as String?) ?: "zrdownloader123"
-            enableV1Signing = true
-            enableV2Signing = true
-            enableV3Signing = true
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = releaseKeystoreFile
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
         }
     }
 
@@ -47,7 +65,11 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
         debug {
             applicationIdSuffix = ".debug"

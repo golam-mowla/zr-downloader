@@ -231,3 +231,25 @@
   - Restored persisted torrents at startup (`restore_persisted_torrents`), wired `SettingsState` proxy into all torrent commands, synced live torrent progress into `EngineState`, and updated `TorrentDetailsDrawer.tsx` peer columns and bitfield piece visualization.
 - **Browser Extension & Security Config (`browser-extension/`, `firefox-extension/`, `tauri.conf.json`, `LICENSE`)**:
   - Fixed `sendBridgeOpen` 401 token-refresh retry for both GET and >7 KB POST payloads, capped passive media sniffer stream caches at 60 items per tab, ignored tiny `< 32 KB` non-binary thumbnails/documents during auto-interception, configured an explicit Tauri 2 CSP in `tauri.conf.json`, and added MIT `LICENSE`.
+
+
+## v2.0.1 Security, Android Engine Hardening, Extension Icons & Cleanup
+- **Android HTTP Range / Resume / Filename / Retry Hardening (`DownloadEngine.kt`, `DownloadWorker.kt`, `DownloadRepositoryImpl.kt`, `DownloadEntity.kt`, `ZrDatabase.kt`)**:
+  - Enforced strict HTTP `206 Partial Content` and `Content-Range` validation for segmented downloads; HTTP `200` responses ignoring `Range` never corrupt segments and cleanly restart from byte `0` on single-stream resume.
+  - Added `ETag` and `Last-Modified` validator persistence (Room v2 migration) and change detection (`ResourceChangedException`) across paused resumes.
+  - Tracked exact expected bytes per segment and full stream, rejecting premature EOF and mismatched lengths instead of marking partial files as `100% Completed`.
+  - Added `sanitizeFilename`, `resolveSafeTargetFile`, and `verifyInsideDirectory` to strip path separators, `..`, control characters, and OS-forbidden characters and reject escapes outside the selected download directory.
+  - Added exponential-backoff retry (up to 3 attempts) only on transient network/HTTP `408`/`429`/`5xx` failures, failing immediately on permanent `4xx`/TLS errors.
+  - Serialized pause/resume/cancel/delete per `taskId` with worker cancellation awaits and engine `Mutex` locks (`ExistingWorkPolicy.KEEP`) to eliminate pause/resume race conditions.
+  - Consolidated `DownloadRepositoryImpl.startDownload` to probe non-media URLs once, handled `magnet:` / `.torrent` links cleanly as Desktop-only errors instead of crashing OkHttp, removed `--no-check-certificates` from `DownloadWorker.kt` and `MediaGrabberDialog.kt`, capped `YoutubeDL` callback progress at `99%` until `execute()` returns, made `DownloadViewModel.kt` engine-update flows reactive, and reported bundled FFmpeg v7.1 status honestly.
+  - Added `DownloadEngineTest.kt` JVM regression tests covering valid `206`, ignored `Range` (`200`), invalid `Content-Range`, premature EOF, changed resource validators on resume, unsafe filename/path traversal, retry limits, and deleted-file segment recalculation.
+  - Added PC-parity media inspection in Android (`AddDownloadDialog.kt` "Inspect Available Video / Audio Formats" shortcut, full codec/FPS/format-ID stream listing with `All / Video / Audio` filter pills in `MediaGrabberDialog.kt`, exact `[audio_id_...]` handling and expanded media hosts in `DownloadWorker.kt` & `DownloadRepositoryImpl.kt`).
+- **Android Signing Security & CI Mandatory Checks (`android/app/build.gradle.kts`, `AndroidManifest.xml`, `.github/workflows/main.yml`)**:
+  - Removed committed `android/app/release.keystore` and hardcoded `"zrdownloader123"` password fallbacks; release signing now requires explicit environment/Gradle properties (`ZR_KEYSTORE_PATH`, `ZR_KEYSTORE_PASSWORD`, `ZR_KEY_PASSWORD`, `ZR_KEY_ALIAS`), and GitHub Actions only publishes release APK/AAB assets when signing secrets are configured.
+  - Ran `cargo test --no-fail-fast` in `build-tauri` and `./gradlew testDebugUnitTest --no-daemon` + `assembleDebug` in `build-android`; removed duplicate `zr` URI scheme in `AndroidManifest.xml`; bumped Android `versionCode` to `23` (`2.0.1`).
+- **Browser & Firefox Extensions (`browser-extension/`, `firefox-extension/`)**:
+  - Added `web_accessible_resources` for `icons/*.png`, displayed ZR icon inside `#zr-floating-grabber` (`content.js`), and switched desktop notification `iconUrl` in `background.js` to `chrome.runtime.getURL("icons/icon128.png")`.
+  - Removed web config/data/font/vector extensions (`json`, `xml`, `yaml`, `yml`, `log`, `md`, `csv`, `txt`, `woff`, `woff2`, `ttf`, `otf`, `eot`, `svg`, `ico`) from auto-intercept `INTERCEPT_EXTENSIONS` while keeping right-click context menu support.
+- **Dead Code & Settings Cleanup**:
+  - Deleted unused React components (`BatchTab.tsx`, `DownloadTab.tsx`, `Header.tsx`, `HistoryTab.tsx`, `IdmDownloadDialog.tsx`, `LogsTab.tsx`, `SettingsTab.tsx`, `UpdatesTab.tsx`), unused Capacitor leftovers (`capacitor.config.ts`, `android/app/capacitor.build.gradle`, `com/getcapacitor` test stubs, `@capacitor/*` dependencies), unused logo/PWA assets, stale `ci/` folder, and checked-in binary `zr-downloader-firefox.xpi`.
+  - Removed unimplemented `minimize_to_tray` and `use_system_dns` toggles from `settings.rs`, `types.ts`, and `PreferencesModal.tsx`.

@@ -46,8 +46,8 @@ jobs:
       - name: Typecheck & Build Frontend
         run: npm run build
 
-      - name: Check Rust Backend & Tests
-        run: cargo check --tests --locked --manifest-path src-tauri/Cargo.toml
+      - name: Check Rust Backend & Run Tests
+        run: cargo test --no-fail-fast --locked --manifest-path src-tauri/Cargo.toml
 
       - name: Pre-populate NSIS Toolchain (Bypass CDN 504)
         shell: pwsh
@@ -107,32 +107,55 @@ jobs:
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
 
       - name: Build Native Android APK and AAB (Kotlin + Jetpack Compose)
+        id: android_build
         working-directory: android
         env:
           JAVA_HOME: ${{ env.JAVA_HOME_21_X64 }}
           GRADLE_OPTS: "-Xmx4096m -XX:+UseG1GC -XX:MaxMetaspaceSize=1024m"
+          ZR_KEYSTORE_BASE64: ${{ secrets.ZR_KEYSTORE_BASE64 }}
+          ZR_KEYSTORE_PASSWORD: ${{ secrets.ZR_KEYSTORE_PASSWORD }}
+          ZR_KEY_PASSWORD: ${{ secrets.ZR_KEY_PASSWORD }}
+          ZR_KEY_ALIAS: ${{ secrets.ZR_KEY_ALIAS }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleRelease --no-daemon --stacktrace
+          ./gradlew testDebugUnitTest --no-daemon --stacktrace
           ./gradlew assembleDebug --no-daemon --stacktrace
-          ./gradlew bundleRelease --no-daemon --stacktrace || true
+          if [ -n "${ZR_KEYSTORE_BASE64:-}" ] && [ -n "${ZR_KEYSTORE_PASSWORD:-}" ] && [ -n "${ZR_KEY_PASSWORD:-}" ]; then
+            echo "$ZR_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/zr-release.keystore"
+            export ZR_KEYSTORE_PATH="$RUNNER_TEMP/zr-release.keystore"
+            ./gradlew assembleRelease bundleRelease --no-daemon --stacktrace
+            echo "has_signing=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Android release signing secrets not configured; skipping signed release APK/AAB."
+            echo "has_signing=false" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Collect Android Release Packages
+      - name: Collect Android Debug & Signed Release Packages
         run: |
-          mkdir -p release-android
-          find android/app/build/outputs/apk -type f -name "*.apk" -exec cp {} release-android/ \;
-          find android/app/build/outputs/bundle -type f -name "*.aab" -exec cp {} release-android/ \;
-          ls -la release-android/
+          mkdir -p android-debug-artifacts release-android
+          find android/app/build/outputs/apk/debug -type f -name "*.apk" -exec cp {} android-debug-artifacts/ \;
+          if [ "${{ steps.android_build.outputs.has_signing }}" = "true" ]; then
+            find android/app/build/outputs/apk/release -type f -name "*.apk" -exec cp {} release-android/ \;
+            find android/app/build/outputs/bundle/release -type f -name "*.aab" -exec cp {} release-android/ \;
+          fi
+          ls -la android-debug-artifacts/ release-android/
 
-      - name: Upload Android Artifacts (APK + AAB)
+      - name: Upload Android Debug Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZR-Downloader-Android-Debug-APK
+          path: android-debug-artifacts/*
+
+      - name: Upload Signed Android Release Artifacts (APK + AAB)
+        if: steps.android_build.outputs.has_signing == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ZR-Downloader-Android-APK-AAB
           path: release-android/*
 
-      - name: Attach APK and AAB to GitHub Release
+      - name: Attach Signed APK and AAB to GitHub Release
         uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') && steps.android_build.outputs.has_signing == 'true'
         with:
           files: release-android/*
         env:

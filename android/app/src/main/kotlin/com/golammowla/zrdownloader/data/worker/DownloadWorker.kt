@@ -52,7 +52,8 @@ class DownloadWorker @AssistedInject constructor(
                 entity.copy(status = DownloadStatus.DOWNLOADING.name, errorMessage = null)
             )
 
-            val targetFile = File(domainItem.savePath, domainItem.filename)
+            val safeFilename = DownloadEngine.sanitizeFilename(domainItem.filename)
+            val targetFile = DownloadEngine.resolveSafeTargetFile(File(domainItem.savePath), safeFilename)
             val parentDir = targetFile.parentFile
             if (parentDir != null && !parentDir.exists()) {
                 parentDir.mkdirs()
@@ -61,14 +62,15 @@ class DownloadWorker @AssistedInject constructor(
             if (isMediaUrl(domainItem.url)) {
                 val isAudio = domainItem.filename.endsWith(".mp3", ignoreCase = true) ||
                         domainItem.filename.endsWith(".m4a", ignoreCase = true) ||
-                        domainItem.filename.contains("[Audio]", ignoreCase = true)
+                        domainItem.filename.endsWith(".opus", ignoreCase = true) ||
+                        domainItem.filename.contains("[Audio]", ignoreCase = true) ||
+                        domainItem.filename.contains("[audio_id_", ignoreCase = true)
 
                 val request = YoutubeDLRequest(domainItem.url)
                 request.addOption("-o", targetFile.absolutePath)
                 request.addOption("--no-part")
                 request.addOption("--no-playlist")
                 request.addOption("--no-update")
-                request.addOption("--no-check-certificates")
                 request.addOption("--retries", "5")
                 request.addOption("--fragment-retries", "5")
                 request.addOption("-c")
@@ -80,9 +82,15 @@ class DownloadWorker @AssistedInject constructor(
                 }
 
                 if (isAudio) {
-                    request.addOption("-x")
-                    request.addOption("--audio-format", "mp3")
-                    request.addOption("-f", "ba/b")
+                    val audioIdMatch = "\\[audio_id_([^\\]]+)\\]".toRegex().find(domainItem.filename)
+                    if (audioIdMatch != null) {
+                        val fid = audioIdMatch.groupValues[1]
+                        request.addOption("-f", "$fid/ba/b")
+                    } else {
+                        request.addOption("-x")
+                        request.addOption("--audio-format", "mp3")
+                        request.addOption("-f", "ba/b")
+                    }
                 } else {
                     val fn = domainItem.filename
                     val resWithIdMatch = "\\[(\\d+)p_id_([^\\]]+)\\]".toRegex().find(fn)
@@ -136,33 +144,31 @@ class DownloadWorker @AssistedInject constructor(
 
                 var lastProgressTime = 0L
                 YoutubeDL.getInstance().execute(request, taskId) { progress, etaInSeconds, line ->
-                    val pct = progress.coerceIn(0f, 100f)
+                    val pct = progress.coerceIn(0f, 99f)
                     val etaStr = if (etaInSeconds > 0) "${etaInSeconds}s" else "--"
                     val speedStr = if (!line.isNullOrBlank()) line.trim() else "Downloading..."
 
                     val now = System.currentTimeMillis()
-                    if (now - lastProgressTime >= 400 || pct >= 100f) {
+                    if (now - lastProgressTime >= 400) {
                         lastProgressTime = now
                         val updatedItem = domainItem.copy(
                             percent = pct,
                             speedFormatted = speedStr,
                             etaFormatted = etaStr,
-                            status = if (pct >= 100f) DownloadStatus.COMPLETED else DownloadStatus.DOWNLOADING
+                            status = DownloadStatus.DOWNLOADING
                         )
                         runBlocking(Dispatchers.IO) {
                             downloadDao.update(DownloadEntity.fromDomain(updatedItem))
                         }
 
-                        if (pct < 100f) {
-                            notificationManager.notify(
-                                notifId,
-                                buildNotification(
-                                    domainItem.filename,
-                                    pct.toInt(),
-                                    "$speedStr • ETA $etaStr"
-                                )
+                        notificationManager.notify(
+                            notifId,
+                            buildNotification(
+                                domainItem.filename,
+                                pct.toInt(),
+                                "$speedStr • ETA $etaStr"
                             )
-                        }
+                        )
                     }
                 }
             } else {
@@ -174,16 +180,20 @@ class DownloadWorker @AssistedInject constructor(
                     isResumable = domainItem.isResumable,
                     chunkCount = domainItem.chunkCount,
                     existingSegments = domainItem.segments,
+                    expectedETag = domainItem.eTag,
+                    expectedLastModified = domainItem.lastModified,
                     onProgress = { update ->
                         val updatedItem = domainItem.copy(
                             downloadedBytes = update.downloadedBytes,
                             totalBytes = update.totalBytes,
-                            percent = update.percent,
+                            percent = update.percent.coerceIn(0f, 99f),
                             speedBps = update.speedBps,
                             speedFormatted = update.speedFormatted,
                             etaFormatted = update.etaFormatted,
-                            status = if (update.percent >= 100f) DownloadStatus.COMPLETED else DownloadStatus.DOWNLOADING,
-                            segments = update.segments
+                            status = DownloadStatus.DOWNLOADING,
+                            segments = update.segments,
+                            eTag = update.eTag ?: domainItem.eTag,
+                            lastModified = update.lastModified ?: domainItem.lastModified
                         )
 
                         downloadDao.update(DownloadEntity.fromDomain(updatedItem))
@@ -258,7 +268,12 @@ class DownloadWorker @AssistedInject constructor(
                 lower.contains("facebook.com") || lower.contains("fb.watch") ||
                 lower.contains("tiktok.com") || lower.contains("kick.com") ||
                 lower.contains("twitch.tv") || lower.contains("twitter.com") ||
-                lower.contains("x.com") || lower.contains("vimeo.com")
+                lower.contains("x.com") || lower.contains("vimeo.com") ||
+                lower.contains("reddit.com") || lower.contains("v.redd.it") ||
+                lower.contains("dailymotion.com") || lower.contains("rumble.com") ||
+                lower.contains("bilibili.com") || lower.contains("soundcloud.com") ||
+                lower.contains("bandcamp.com") || lower.contains("mixcloud.com") ||
+                lower.contains("streamable.com")
     }
 
     private fun createForegroundInfo(filename: String, progress: Int, statusText: String, notifId: Int): ForegroundInfo {

@@ -70,7 +70,9 @@ data class DownloadItem(
     val isResumable: Boolean = true,
     val errorMessage: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
-    val segments: List<SegmentInfo> = emptyList()
+    val segments: List<SegmentInfo> = emptyList(),
+    val eTag: String? = null,
+    val lastModified: String? = null
 ) {
     val isCompleted: Boolean
         get() = status == DownloadStatus.COMPLETED

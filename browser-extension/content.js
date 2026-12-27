@@ -1895,6 +1895,7 @@
     btn.innerHTML = `
       <div style="display:flex;align-items:center;gap:5px;padding:0 2px;">
         <span style="display:inline-flex;align-items:center;color:#64748b;cursor:grab;font-size:12px;padding:0 2px;user-select:none;" title="Drag to move" id="zr-drag-handle">⠿</span>
+        <img src="${chrome.runtime.getURL("icons/icon32.png")}" width="14" height="14" alt="" style="display:block;border-radius:3px;flex-shrink:0;" onerror="this.style.display='none';" id="zr-brand-icon" />
         <span style="display:inline-block;color:#16a34a;font-size:12px;font-weight:900;text-shadow:0 1px 1px rgba(0,0,0,0.25);" id="zr-play-icon">▶</span>
         <span style="font-size:12px;font-weight:800;letter-spacing:0.2px;font-family:Arial,Tahoma,sans-serif;color:#dc2626;text-shadow:0 1px 0 #ffffff;white-space:nowrap;cursor:pointer;" id="zr-download-text">Download this video</span>
         <span style="font-size:10px;padding:0 4px;cursor:pointer;color:#334155;border-left:1px solid #cbd5e1;" title="Choose quality & format" id="zr-arrow-btn">▼</span>

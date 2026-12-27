@@ -21,8 +21,12 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -35,6 +39,7 @@ class DownloadRepositoryImpl @Inject constructor(
 ) : DownloadRepository {
 
     private val workManager by lazy { WorkManager.getInstance(context) }
+    private val taskLocks = ConcurrentHashMap<String, Mutex>()
 
     private fun isMediaUrl(url: String): Boolean {
         val lower = url.lowercase()
@@ -43,7 +48,18 @@ class DownloadRepositoryImpl @Inject constructor(
                 lower.contains("facebook.com") || lower.contains("fb.watch") ||
                 lower.contains("tiktok.com") || lower.contains("kick.com") ||
                 lower.contains("twitch.tv") || lower.contains("twitter.com") ||
-                lower.contains("x.com") || lower.contains("vimeo.com")
+                lower.contains("x.com") || lower.contains("vimeo.com") ||
+                lower.contains("reddit.com") || lower.contains("v.redd.it") ||
+                lower.contains("dailymotion.com") || lower.contains("rumble.com") ||
+                lower.contains("bilibili.com") || lower.contains("soundcloud.com") ||
+                lower.contains("bandcamp.com") || lower.contains("mixcloud.com") ||
+                lower.contains("streamable.com")
+    }
+
+    private fun isTorrentUrl(url: String): Boolean {
+        val trimmed = url.trim()
+        val lowerPath = trimmed.substringBefore('?').substringBefore('#').lowercase()
+        return trimmed.startsWith("magnet:", ignoreCase = true) || lowerPath.endsWith(".torrent")
     }
 
     override fun getAllDownloads(): Flow<List<DownloadItem>> {
@@ -72,33 +88,61 @@ class DownloadRepositoryImpl @Inject constructor(
         savePath: String?,
         chunkCount: Int
     ): String {
+        val cleanUrl = url.trim()
         val taskId = "zr_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
         val prefs = preferencesRepository.preferencesFlow.first()
-        val isMedia = isMediaUrl(url)
+        val finalSavePath = savePath?.takeIf { it.isNotBlank() } ?: prefs.downloadPath
 
-        val finalFilename = if (!filename.isNullOrBlank()) {
-            filename
-        } else if (isMedia) {
-            "Media_${System.currentTimeMillis()}.mp4"
-        } else {
-            downloadEngine.probeUrl(url).suggestedFilename
+        if (isTorrentUrl(cleanUrl)) {
+            val safeTorrentName = DownloadEngine.sanitizeFilename(
+                filename?.takeIf { it.isNotBlank() } ?: "Torrent_Download.torrent"
+            )
+            val errItem = DownloadItem(
+                id = taskId,
+                url = cleanUrl,
+                filename = safeTorrentName,
+                savePath = finalSavePath,
+                totalBytes = 0L,
+                downloadedBytes = 0L,
+                percent = 0f,
+                status = DownloadStatus.ERROR,
+                category = DownloadCategory.TORRENTS,
+                chunkCount = 1,
+                isResumable = false,
+                speedFormatted = "Desktop Only",
+                errorMessage = "BitTorrent / Magnet downloads are currently supported on ZR Downloader Desktop only.",
+                createdAt = System.currentTimeMillis()
+            )
+            downloadDao.insert(DownloadEntity.fromDomain(errItem))
+            return taskId
         }
 
-        val finalSavePath = savePath?.takeIf { it.isNotBlank() } ?: prefs.downloadPath
-        val finalChunks = if (chunkCount in 1..32) chunkCount else prefs.defaultConnections
+        val isMedia = isMediaUrl(cleanUrl)
+        val probeResult = if (isMedia) null else downloadEngine.probeUrl(cleanUrl)
 
-        val isAudio = finalFilename.endsWith(".mp3", ignoreCase = true) || finalFilename.endsWith(".m4a", ignoreCase = true)
+        val rawFilename = filename?.takeIf { it.isNotBlank() }
+            ?: probeResult?.suggestedFilename
+            ?: if (isMedia) "Media_${System.currentTimeMillis()}.mp4" else "downloaded_file"
+        val finalFilename = DownloadEngine.sanitizeFilename(rawFilename)
+
+        val finalChunks = if (chunkCount in 1..32) chunkCount else prefs.defaultConnections
+        val isAudio = finalFilename.endsWith(".mp3", ignoreCase = true) ||
+                finalFilename.endsWith(".m4a", ignoreCase = true) ||
+                finalFilename.endsWith(".opus", ignoreCase = true) ||
+                finalFilename.contains("[Audio]", ignoreCase = true) ||
+                finalFilename.contains("[audio_id_", ignoreCase = true)
         val category = when {
             isAudio -> DownloadCategory.AUDIO
             isMedia -> DownloadCategory.VIDEOS
-            else -> downloadEngine.probeUrl(url).category
+            else -> probeResult?.category ?: DownloadCategory.ALL
         }
 
-        val totalBytes = if (isMedia) -1L else downloadEngine.probeUrl(url).totalBytes
+        val totalBytes = if (isMedia) -1L else (probeResult?.totalBytes ?: 0L)
+        val isResumable = if (isMedia) true else (probeResult?.isResumable ?: false)
 
         val item = DownloadItem(
             id = taskId,
-            url = url,
+            url = cleanUrl,
             filename = finalFilename,
             savePath = finalSavePath,
             totalBytes = totalBytes,
@@ -107,70 +151,86 @@ class DownloadRepositoryImpl @Inject constructor(
             status = DownloadStatus.DOWNLOADING,
             category = category,
             chunkCount = finalChunks,
-            isResumable = true,
-            createdAt = System.currentTimeMillis()
+            isResumable = isResumable,
+            createdAt = System.currentTimeMillis(),
+            eTag = probeResult?.eTag,
+            lastModified = probeResult?.lastModified
         )
 
         downloadDao.insert(DownloadEntity.fromDomain(item))
-        enqueueWorker(taskId, prefs.wifiOnly)
+        taskLocks.computeIfAbsent(taskId) { Mutex() }.withLock {
+            enqueueWorkerLocked(taskId, prefs.wifiOnly)
+        }
 
         return taskId
     }
 
     override suspend fun pauseDownload(id: String) {
-        try {
-            YoutubeDL.getInstance().destroyProcessById(id)
-        } catch (_: Exception) {}
-        downloadEngine.cancelTask(id)
-        workManager.cancelUniqueWork(id)
-        val current = downloadDao.getById(id)?.toDomain()
-        if (current != null) {
-            downloadDao.update(
-                DownloadEntity.fromDomain(
-                    current.copy(status = DownloadStatus.PAUSED, speedFormatted = "Paused", etaFormatted = "--")
+        taskLocks.computeIfAbsent(id) { Mutex() }.withLock {
+            stopActiveWorkAndAwait(id)
+            val current = downloadDao.getById(id)?.toDomain()
+            if (current != null && !current.isCompleted) {
+                downloadDao.update(
+                    DownloadEntity.fromDomain(
+                        current.copy(status = DownloadStatus.PAUSED, speedFormatted = "Paused", etaFormatted = "--")
+                    )
                 )
-            )
+            }
         }
     }
 
     override suspend fun resumeDownload(id: String) {
-        val item = downloadDao.getById(id)?.toDomain() ?: return
-        val prefs = preferencesRepository.preferencesFlow.first()
+        taskLocks.computeIfAbsent(id) { Mutex() }.withLock {
+            val item = downloadDao.getById(id)?.toDomain() ?: return
+            if (item.isCompleted) return
+            stopActiveWorkAndAwait(id)
+            val prefs = preferencesRepository.preferencesFlow.first()
 
-        downloadDao.update(
-            DownloadEntity.fromDomain(
-                item.copy(status = DownloadStatus.DOWNLOADING, speedFormatted = "Resuming...", etaFormatted = "--")
+            val latest = downloadDao.getById(id)?.toDomain() ?: item
+            downloadDao.update(
+                DownloadEntity.fromDomain(
+                    latest.copy(
+                        status = DownloadStatus.DOWNLOADING,
+                        errorMessage = null,
+                        speedFormatted = "Resuming...",
+                        etaFormatted = "--"
+                    )
+                )
             )
-        )
-        enqueueWorker(id, prefs.wifiOnly)
+            enqueueWorkerLocked(id, prefs.wifiOnly)
+        }
     }
 
     override suspend fun deleteDownload(id: String, deleteFile: Boolean) {
-        pauseDownload(id)
-        val item = downloadDao.getById(id)?.toDomain()
-        downloadDao.deleteById(id)
+        taskLocks.computeIfAbsent(id) { Mutex() }.withLock {
+            stopActiveWorkAndAwait(id)
+            val item = downloadDao.getById(id)?.toDomain()
+            downloadDao.deleteById(id)
 
-        if (deleteFile && item != null) {
-            try {
-                val file = File(item.savePath, item.filename)
-                if (file.exists()) file.delete()
-                val partDir = File(item.savePath, ".zr_tmp_$id")
-                if (partDir.exists()) partDir.deleteRecursively()
-            } catch (e: Exception) {
-                // Ignore file deletion errors
+            if (deleteFile && item != null) {
+                try {
+                    val file = DownloadEngine.resolveSafeTargetFile(File(item.savePath), item.filename)
+                    if (file.exists()) file.delete()
+                    val partDir = File(item.savePath, ".zr_tmp_$id")
+                    if (partDir.exists()) partDir.deleteRecursively()
+                } catch (_: Exception) {
+                    // Ignore file deletion errors
+                }
             }
         }
     }
 
     override suspend fun cancelDownload(id: String) {
-        pauseDownload(id)
-        val current = downloadDao.getById(id)?.toDomain()
-        if (current != null) {
-            downloadDao.update(
-                DownloadEntity.fromDomain(
-                    current.copy(status = DownloadStatus.PAUSED, speedFormatted = "Cancelled", etaFormatted = "--")
+        taskLocks.computeIfAbsent(id) { Mutex() }.withLock {
+            stopActiveWorkAndAwait(id)
+            val current = downloadDao.getById(id)?.toDomain()
+            if (current != null && !current.isCompleted) {
+                downloadDao.update(
+                    DownloadEntity.fromDomain(
+                        current.copy(status = DownloadStatus.PAUSED, speedFormatted = "Cancelled", etaFormatted = "--")
+                    )
                 )
-            )
+            }
         }
     }
 
@@ -182,7 +242,28 @@ class DownloadRepositoryImpl @Inject constructor(
         downloadDao.update(DownloadEntity.fromDomain(item))
     }
 
-    private fun enqueueWorker(taskId: String, wifiOnly: Boolean) {
+    private suspend fun stopActiveWorkAndAwait(id: String) {
+        try {
+            YoutubeDL.getInstance().destroyProcessById(id)
+        } catch (_: Exception) {}
+        downloadEngine.cancelTask(id)
+        workManager.cancelUniqueWork(id)
+        withTimeoutOrNull(4000L) {
+            workManager.getWorkInfosForUniqueWorkFlow(id).first { infos ->
+                infos.isEmpty() || infos.all { it.state.isFinished }
+            }
+        }
+        downloadEngine.awaitTaskStopped(id)
+    }
+
+    private suspend fun enqueueWorkerLocked(taskId: String, wifiOnly: Boolean) {
+        withTimeoutOrNull(4000L) {
+            workManager.getWorkInfosForUniqueWorkFlow(taskId).first { infos ->
+                infos.isEmpty() || infos.all { it.state.isFinished }
+            }
+        }
+        downloadEngine.awaitTaskStopped(taskId)
+
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(if (wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED)
             .build()
@@ -192,6 +273,6 @@ class DownloadRepositoryImpl @Inject constructor(
             .setInputData(workDataOf(DownloadWorker.KEY_TASK_ID to taskId))
             .build()
 
-        workManager.enqueueUniqueWork(taskId, ExistingWorkPolicy.REPLACE, request)
+        workManager.enqueueUniqueWork(taskId, ExistingWorkPolicy.KEEP, request)
     }
 }

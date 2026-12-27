@@ -51,8 +51,8 @@ async function getBridgeConfig() {
 const INTERCEPT_EXTENSIONS = new Set([
   // Torrent files
   "torrent",
-  // Images (full IDM format coverage)
-  "jpg", "jpeg", "png", "webp", "gif", "bmp", "svg", "ico", "tiff", "tif",
+  // Images (full IDM format coverage, excluding inline vector/favicon assets)
+  "jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff", "tif",
   "avif", "heic", "heif", "psd", "ai", "raw", "cr2", "nef",
   // Archives & 7zip variants
   "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso", "tgz",
@@ -62,13 +62,10 @@ const INTERCEPT_EXTENSIONS = new Set([
   // Media files & variants
   "mp4", "mkv", "avi", "mov", "webm", "flv", "wmv", "mp3", "flac", "wav", "m4a", "aac", "ogg",
   "ts", "m4v", "3gp", "mpg", "mpeg", "opus", "wma", "m4s", "f4v", "ogv", "vob", "m2ts", "mts", "alac", "aiff", "mid", "midi",
-  // Documents & Data
-  "pdf", "epub", "mobi", "docx", "doc", "xlsx", "xls", "pptx", "ppt", "csv", "txt", "rtf", "odt", "ods", "odp",
-  "json", "xml", "yaml", "yml", "sql", "md", "log",
+  // Documents & Books
+  "pdf", "epub", "mobi", "docx", "doc", "xlsx", "xls", "pptx", "ppt", "rtf", "odt", "ods", "odp", "sql",
   // AI Models & 3D
   "safetensors", "ckpt", "gguf", "onnx", "pt", "pth", "h5", "tflite", "obj", "fbx", "gltf", "glb", "blend", "stl",
-  // Fonts
-  "ttf", "otf", "woff2", "woff", "eot",
   // Disk / Data / Binary
   "img", "vhd", "vmdk", "bin", "cue", "nrg", "rom"
 ]);
@@ -551,7 +548,7 @@ async function handleDownloadInterception(downloadItem, suggest) {
         if (storage.showNotifications === true) {
           chrome.notifications.create({
             type: "basic",
-            iconUrl: "icons/icon128.png",
+            iconUrl: chrome.runtime.getURL("icons/icon128.png"),
             title: "ZR Downloader 🚀",
             message: isTorrent
               ? `Intercepted BitTorrent download:\n${cleanFilename || "Torrent file"}`
@@ -574,7 +571,7 @@ async function handleDownloadInterception(downloadItem, suggest) {
             : "ZR Downloader is not running. Download will proceed in browser.";
         chrome.notifications.create({
           type: "basic",
-          iconUrl: "icons/icon128.png",
+          iconUrl: chrome.runtime.getURL("icons/icon128.png"),
           title: "ZR Downloader - Capture Skipped",
           message: failMessage,
           priority: 2,
