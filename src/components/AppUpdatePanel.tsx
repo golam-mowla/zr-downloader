@@ -18,7 +18,7 @@ export interface AppUpdateInfo {
 
 const DISMISS_KEY = "zr-update-dismissed-version";
 const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000; // re-check every 6 hours
-const FIRST_CHECK_DELAY_MS = 8000; // do not slow down app start-up
+const FIRST_CHECK_DELAY_MS = 800; // check shortly after app launch (LSD-style)
 
 function errText(e: unknown): string {
   if (typeof e === "string") return e;
@@ -42,6 +42,7 @@ export function useAppUpdate(autoCheck: boolean) {
   const [installing, setInstalling] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [checkedOnce, setCheckedOnce] = useState(false);
+  const [promptDismissed, setPromptDismissed] = useState(false);
 
   const check = useCallback(async () => {
     setChecking(true);
@@ -55,6 +56,10 @@ export function useAppUpdate(autoCheck: boolean) {
       setChecking(false);
       setCheckedOnce(true);
     }
+  }, []);
+
+  const dismissPrompt = useCallback(() => {
+    setPromptDismissed(true);
   }, []);
 
   const install = useCallback(async () => {
@@ -93,10 +98,136 @@ export function useAppUpdate(autoCheck: boolean) {
     };
   }, [autoCheck, check]);
 
-  return { info, checking, installing, error, checkedOnce, check, install, openReleasePage };
+  return {
+    info,
+    checking,
+    installing,
+    error,
+    checkedOnce,
+    promptDismissed,
+    dismissPrompt,
+    check,
+    install,
+    openReleasePage,
+  };
 }
 
 type UpdateState = ReturnType<typeof useAppUpdate>;
+
+/** Startup "Update Available" dialog modeled after LSD's startup update prompt. */
+export const AppUpdatePromptModal: React.FC<{ update: UpdateState }> = ({ update }) => {
+  const { info, installing, error, promptDismissed, dismissPrompt, install, openReleasePage } = update;
+
+  const [permanentlyDismissed] = useState<string>(() => {
+    try {
+      return localStorage.getItem(DISMISS_KEY) || "";
+    } catch {
+      return "";
+    }
+  });
+
+  if (!info?.updateAvailable || promptDismissed) return null;
+  if (permanentlyDismissed === info.latestVersion) return null;
+
+  const handleLater = () => {
+    if (!installing) dismissPrompt();
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4"
+      onClick={handleLater}
+    >
+      <div
+        className="w-full max-w-md rounded-xl border border-zr bg-zr-surface shadow-2xl overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between gap-3 px-5 py-4 border-b border-zr">
+          <div className="flex items-center gap-3 min-w-0">
+            <img
+              src="/icon.png"
+              alt="ZR Downloader"
+              className="w-9 h-9 rounded-lg shrink-0 object-cover"
+              onError={(e) => {
+                (e.currentTarget as HTMLImageElement).style.display = "none";
+              }}
+            />
+            <div className="min-w-0">
+              <h2 className="text-[15px] font-bold text-zr-primary leading-tight">
+                Update Available
+              </h2>
+              <div className="text-[12px] text-zr-muted mt-0.5">
+                v{info.currentVersion} → v{info.latestVersion}
+                {info.assetSize > 0 ? ` • ${fmtSize(info.assetSize)}` : ""}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleLater}
+            disabled={installing}
+            className="px-2.5 py-1 rounded-md text-[12px] font-medium border border-zr text-zr-secondary hover:text-zr-primary hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+          >
+            Later
+          </button>
+        </div>
+
+        <div className="p-5 space-y-3.5">
+          <p className="text-[13px] text-zr-secondary leading-relaxed">
+            New version <b className="text-zr-primary">v{info.latestVersion}</b> is available on GitHub. Do you want to download and install the update now?
+          </p>
+
+          {info.releaseNotes && (
+            <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap text-[11.5px] leading-snug p-2.5 rounded-lg bg-slate-100 dark:bg-slate-800/70 text-zr-secondary border border-zr">
+              {info.releaseNotes}
+            </pre>
+          )}
+
+          {error && (
+            <div className="text-[12px] text-red-600 dark:text-red-400 font-medium bg-red-500/10 border border-red-500/20 rounded-md px-3 py-2">
+              Update failed: {error}
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 gap-2.5 pt-1">
+            {info.assetUrl ? (
+              <button
+                type="button"
+                onClick={() => void install()}
+                disabled={installing}
+                className="px-3.5 py-2 rounded-lg text-[13px] font-bold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-60 flex items-center justify-center gap-1.5"
+              >
+                {installing ? (
+                  <RefreshCw className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Download className="w-4 h-4" />
+                )}
+                <span>{installing ? "Downloading..." : "Update Now"}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void openReleasePage()}
+                className="px-3.5 py-2 rounded-lg text-[13px] font-bold text-white bg-blue-600 hover:bg-blue-700 flex items-center justify-center gap-1.5"
+              >
+                <ExternalLink className="w-4 h-4" />
+                <span>Download Page</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleLater}
+              disabled={installing}
+              className="px-3.5 py-2 rounded-lg text-[13px] font-semibold border border-zr text-zr-secondary hover:text-zr-primary hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+            >
+              Later
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
 
 /** Slim bar at the top of the window: shown only when a newer GitHub release exists. */
 export const AppUpdateBanner: React.FC<{ update: UpdateState }> = ({ update }) => {
