@@ -253,3 +253,12 @@
 - **Dead Code & Settings Cleanup**:
   - Deleted unused React components (`BatchTab.tsx`, `DownloadTab.tsx`, `Header.tsx`, `HistoryTab.tsx`, `IdmDownloadDialog.tsx`, `LogsTab.tsx`, `SettingsTab.tsx`, `UpdatesTab.tsx`), unused Capacitor leftovers (`capacitor.config.ts`, `android/app/capacitor.build.gradle`, `com/getcapacitor` test stubs, `@capacitor/*` dependencies), unused logo/PWA assets, stale `ci/` folder, and checked-in binary `zr-downloader-firefox.xpi`.
   - Removed unimplemented `minimize_to_tray` and `use_system_dns` toggles from `settings.rs`, `types.ts`, and `PreferencesModal.tsx`.
+
+## v2.0.2 Extension Social Grabber & Startup Update Prompt
+- **Browser & Firefox Extensions (`browser-extension/`, `firefox-extension/`, v3.8.2)**:
+  - Added `media-target-utils.js` (`canonicalFacebookVideoUrl`, `canonicalInstagramVideoUrl`, `cleanSocialTitle`) and `social-main-world.js` (MAIN-world per-card React fiber extractor for Facebook & Instagram, up to 26 levels + play-button/link wrappers without crossing `[role='feed']`).
+  - Fixed `content.js` block-scoped `pageUrl` `ReferenceError` so `GET /formats` populates real available qualities for each hovered/playing video instead of hardcoded placeholder resolutions, added portrait Reel resolution mapping (`1280 -> 720p HD`, `640 -> 360p`), added Facebook `[data-ad-rendering-role='story_message']` + `?v=`/`pfbid`/`data-video-id` selectors, and filtered duplicate Reel overlay usernames on Instagram.
+  - Updated `background.js` with URL-safe base64 `efg` decoding (`videoId`, `isDashVideoOnly`, `isAudio`), root/`?_fb_noscript=1` guards, `45s` non-YouTube `/formats` timeout, and omission of raw `Cookie:`/`User-Agent` headers on Instagram/`GET /formats`-verified `yt-dlp` jobs to eliminate `HTTP 401 Unauthorized` & `Deprecated Feature` warnings while preserving cookies on direct CDN/HTTP downloads.
+  - Left YouTube handling untouched.
+- **LSD-Style Startup Update Available System (`src/components/AppUpdatePanel.tsx`, `src/App.tsx`, `src-tauri/src/media.rs`)**:
+  - Added `AppUpdatePromptModal` checking GitHub Releases immediately on startup (`800ms`) with **`v{current} → v{latest}`**, release notes preview, **Update Now** 1-click download/launch, **Download Page**, and **Later** deferral, alongside `.msi` installer fallback support in `media.rs`.

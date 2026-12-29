@@ -46,7 +46,36 @@
       s.onload = () => s.remove();
       (document.head || document.documentElement).appendChild(s);
     }
+    const isSocialMainHost =
+      window.location.hostname.includes("facebook.com") ||
+      window.location.hostname.includes("fb.watch") ||
+      window.location.hostname.includes("instagram.com");
+    if (isSocialMainHost && mv === 2 && !document.getElementById("zr-social-main-injected")) {
+      const s = document.createElement("script");
+      s.id = "zr-social-main-injected";
+      s.src = chrome.runtime.getURL("social-main-world.js");
+      s.onload = () => s.remove();
+      (document.head || document.documentElement).appendChild(s);
+    }
   } catch (e) {}
+
+  function requestSocialDataSync(vid) {
+    if (!vid || typeof vid.setAttribute !== "function") return null;
+    let result = null;
+    const handler = (e) => {
+      result = e && e.detail ? e.detail : null;
+    };
+    window.addEventListener("ZR_RESPONSE_SOCIAL_DATA", handler, { once: true });
+    try {
+      vid.setAttribute("data-zr-target", "1");
+      window.dispatchEvent(new CustomEvent("ZR_REQUEST_SOCIAL_DATA"));
+    } catch {}
+    window.removeEventListener("ZR_RESPONSE_SOCIAL_DATA", handler);
+    try {
+      vid.removeAttribute("data-zr-target");
+    } catch {}
+    return result;
+  }
 
   // Cached YouTube data from MAIN world helper (yt-main-world.js)
   let lastYouTubeData = null;
@@ -314,41 +343,138 @@
     return closestVid || vids[0];
   }
 
-  // Find Instagram Reel / Post link
-  function findInstagramPostUrl(vid, element) {
-    if (
-      window.location.href.includes("/reel/") ||
-      window.location.href.includes("/p/")
-    ) {
-      return window.location.href;
-    }
-    const container = vid
-      ? vid.closest(
-          "article, div[role='dialog'], div[data-pressable-container='true'], main, section"
-        )
-      : element?.closest("article, div[role='dialog']");
+  function getSocialUtils() {
+    return (typeof globalThis !== "undefined" && globalThis.ZRMediaTargetUtils) || null;
+  }
 
-    if (container) {
-      const link = container.querySelector(
-        "a[href*='/reel/'], a[href*='/p/']"
+  function cleanSocialUrl(raw) {
+    if (!raw || !isValidDownloadUrl(raw)) return "";
+    const utils = getSocialUtils();
+    if (utils) {
+      const h = (() => {
+        try {
+          return new URL(raw).hostname.toLowerCase();
+        } catch {
+          return "";
+        }
+      })();
+      if (h.includes("facebook.com") || h.includes("fb.watch")) {
+        return utils.canonicalFacebookVideoUrl(raw);
+      }
+      if (h.includes("instagram.com")) {
+        return utils.canonicalInstagramVideoUrl(raw);
+      }
+    }
+    try {
+      const u = new URL(raw);
+      ["__tn__", "rdid", "notif_id", "notif_t", "ref", "mibextid", "igsh", "is_from_webapp", "sender_device", "_fb_noscript"].forEach((k) =>
+        u.searchParams.delete(k)
       );
-      if (link && link.href) return link.href;
+      for (const k of Array.from(u.searchParams.keys())) {
+        if (k.startsWith("__cft__")) u.searchParams.delete(k);
+      }
+      return u.toString();
+    } catch {
+      return raw;
+    }
+  }
+
+  function isResolvedVideoUrl(rawUrl, host) {
+    if (!rawUrl) return false;
+    const utils = getSocialUtils();
+    try {
+      const u = new URL(rawUrl);
+      const h = (host || u.hostname || "").toLowerCase();
+      if (h.includes("facebook.com") || h.includes("fb.watch")) {
+        return Boolean(utils ? utils.canonicalFacebookVideoUrl(rawUrl) : /\/(reel|reels|videos|share\/[vr]|posts)\//i.test(u.pathname) || u.searchParams.get("v"));
+      }
+      if (h.includes("instagram.com")) {
+        return Boolean(utils ? utils.canonicalInstagramVideoUrl(rawUrl) : /\/(reel|reels|p|tv|stories)\//i.test(u.pathname));
+      }
+      if (h.includes("tiktok.com")) {
+        return /\/video\/\d+/i.test(u.pathname) || h.startsWith("vm.") || h.startsWith("vt.");
+      }
+      if (h.includes("twitter.com") || h.includes("x.com")) {
+        return /\/status\/\d+/i.test(u.pathname);
+      }
+      if (h.includes("reddit.com")) {
+        return /\/comments\/[^/?#]+/i.test(u.pathname);
+      }
+    } catch {
+      return false;
+    }
+    return true;
+  }
+
+  function extractVideoIdFromUrl(rawUrl) {
+    if (!rawUrl) return "";
+    const m = String(rawUrl).match(/(?:\/reel\/|\/reels\/|\/videos\/|[?&]v=|[?&]story_fbid=)(\d{6,})/i);
+    return m ? m[1] : "";
+  }
+
+  function extractIgShortcodeFromUrl(rawUrl) {
+    if (!rawUrl) return "";
+    const m = String(rawUrl).match(/\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]{5,})/i);
+    return m ? m[1] : "";
+  }
+
+  function findEnclosingSingleCard(vid, element) {
+    const directCard =
+      (vid && vid.closest && vid.closest("div[role='article'], div[role='dialog'], article")) ||
+      (element && element.closest && element.closest("div[role='article'], div[role='dialog'], article"));
+    if (
+      directCard &&
+      (!directCard.querySelectorAll || directCard.querySelectorAll("video").length <= 1)
+    ) {
+      return directCard;
+    }
+    let card = null;
+    let probe = vid || element;
+    let steps = 0;
+    while (probe && steps < 28) {
+      if (probe === document.body || probe === document.documentElement) break;
+      const role = probe.getAttribute ? probe.getAttribute("role") : "";
+      if (role === "feed" || role === "main" || probe.tagName === "MAIN") break;
+      if (steps > 0 && probe.querySelectorAll && probe.querySelectorAll("video").length > 1) break;
+      card = probe;
+      if (role === "article" || role === "dialog") break;
+      probe = probe.parentElement;
+      steps++;
+    }
+    return card;
+  }
+
+  // Find Instagram Reel / Post link (within the hovered video's own post container, never home feed root)
+  function findInstagramPostUrl(vid, element) {
+    const utils = getSocialUtils();
+    const currentCanon = utils
+      ? utils.canonicalInstagramVideoUrl(window.location.href)
+      : cleanSocialUrl(window.location.href);
+    if (currentCanon) return currentCanon;
+
+    const container =
+      (vid &&
+        vid.closest(
+          "article, div[role='dialog'], div[data-pressable-container='true']"
+        )) ||
+      (element && element.closest && element.closest("article, div[role='dialog']")) ||
+      findEnclosingSingleCard(vid, element);
+
+    if (container && container.querySelectorAll) {
+      const anchors = container.querySelectorAll("a[href*='/reel/'], a[href*='/reels/'], a[href*='/p/'], a[href*='/tv/'], a[href*='/stories/']");
+      for (const a of anchors) {
+        if (a && a.href) {
+          const c = utils ? utils.canonicalInstagramVideoUrl(a.href) : cleanSocialUrl(a.href);
+          if (c) return c;
+        }
+      }
       const timeLink = container.querySelector("time")?.closest("a");
-      if (timeLink && timeLink.href) return timeLink.href;
+      if (timeLink && timeLink.href) {
+        const c = utils ? utils.canonicalInstagramVideoUrl(timeLink.href) : cleanSocialUrl(timeLink.href);
+        if (c) return c;
+      }
     }
-
-    let parent = vid ? vid.parentElement : element?.parentElement;
-    let depth = 0;
-    while (parent && depth < 16) {
-      const link = parent.querySelector("a[href*='/reel/'], a[href*='/p/']");
-      if (link && link.href) return link.href;
-      const timeLink = parent.querySelector("time")?.closest("a");
-      if (timeLink && timeLink.href) return timeLink.href;
-      parent = parent.parentElement;
-      depth++;
-    }
-
-    return window.location.href;
+    return "";
   }
 
   // Cross-Shadow-DOM ancestor lookup (critical for Reddit shreddit-player web components)
@@ -528,54 +654,170 @@
     }
 
     // Facebook / TikTok / Twitch / Vimeo / Others
-    let fallbackPostUrl = "";
-    if (hostname.includes("facebook.com") || hostname.includes("fb.watch")) {
-      if (!/\/(reel|videos|watch)\b/i.test(window.location.href)) {
-        const card = closestAcrossShadow(element, "div[role='article'], article");
-        const anchor = card?.querySelector(
-          "a[href*='/reel/'], a[href*='/videos/'], a[href*='/watch/'], a[href*='/posts/']"
-        );
-        if (anchor && anchor.href && isValidDownloadUrl(anchor.href)) {
-          fallbackPostUrl = anchor.href;
-        }
-      }
-    } else if (hostname.includes("tiktok.com")) {
-      if (!window.location.href.includes("/video/")) {
-        const card = closestAcrossShadow(
-          element,
-          "[data-e2e='recommend-list-item-container'], [class*='DivItemContainer'], article"
-        );
-        const anchor = card?.querySelector("a[href*='/video/']");
-        if (anchor && anchor.href && isValidDownloadUrl(anchor.href)) {
-          fallbackPostUrl = anchor.href;
-        }
-      }
-    }
-
     const vid =
       (element?.tagName === "VIDEO"
         ? element
         : element?.querySelector?.("video") || closestAcrossShadow(element, "video")) ||
       currentTargetVideo;
 
-    let cleanTitle = document.title
-      .replace(/ - Kick$/, "")
-      .replace(/ \| Instagram$/, "")
-      .replace(/ \/ X$/, "")
-      .replace(/ \| Facebook$/, "")
-      .replace(/ \| TikTok$/, "")
-      .replace(/^\d+(?:[.,]\d+)?[KMB]?\s+views\s*·\s*\d+(?:[.,]\d+)?[KMB]?\s+reactions?\s*\|\s*/i, "")
-      .trim();
-    if (cleanTitle.length > 100) {
-      cleanTitle = cleanTitle.slice(0, 100).trim();
+    const utils = getSocialUtils();
+    const isFb = hostname.includes("facebook.com") || hostname.includes("fb.watch");
+    let fallbackPostUrl = "";
+    let cardTitle = "";
+    let cardVideoId = "";
+    let socialData = null;
+
+    if (isFb) {
+      socialData = requestSocialDataSync(vid);
+      if (socialData && socialData.videoId) {
+        cardVideoId = socialData.videoId;
+      }
+
+      const candidates = [];
+      if (socialData && socialData.postUrl) candidates.push(socialData.postUrl);
+      if (socialData && socialData.videoId) {
+        candidates.push(`https://www.facebook.com/watch/?v=${socialData.videoId}`);
+      }
+
+      const card = findEnclosingSingleCard(vid, element);
+      if (card && card.querySelectorAll) {
+        const linkSelectors = [
+          "a[href*='/reel/']",
+          "a[href*='/reels/']",
+          "a[href*='/videos/']",
+          "a[href*='/watch?v=']",
+          "a[href*='/watch/?v=']",
+          "a[href*='?v=']",
+          "a[href*='&v=']",
+          "a[href*='/video.php']",
+          "a[href*='story.php']",
+          "a[href*='fbid=']",
+          "a[href*='/share/v/']",
+          "a[href*='/share/r/']",
+          "a[href*='story_fbid=']",
+          "a[href*='/posts/']",
+          "a[href*='pfbid']",
+          "a[href*='fb.watch/']",
+        ];
+        const anchors = card.querySelectorAll(linkSelectors.join(", "));
+        for (const a of anchors) {
+          if (a && a.href) candidates.push(a.href);
+        }
+
+        // Check timestamp/attribution links if href isn't hydrated in DOM yet or data-video-id is present
+        if (!cardVideoId) {
+          const dataVidEl = card.querySelector("[data-video-id]");
+          const dv = dataVidEl && dataVidEl.getAttribute && dataVidEl.getAttribute("data-video-id");
+          if (dv && /^\d{6,}$/.test(dv)) {
+            cardVideoId = dv;
+            candidates.push(`https://www.facebook.com/watch/?v=${dv}`);
+          }
+        }
+
+        // Extract caption + author strictly inside the single post card
+        const uiWords = /^(like|comment|share|send|follow|following|subscribe|sponsored|reels|watch|see more|see less|more|mute|unmute|play|pause|\d+\s*[smhdwy]|just now)$/i;
+        let author = "";
+        let caption = "";
+
+        const msgNodes = card.querySelectorAll(
+          "[data-ad-rendering-role='story_message'], [data-ad-preview='message'], [data-ad-comet-preview='message'], [data-testid='post_message'], blockquote"
+        );
+        for (const n of msgNodes) {
+          const txt = (n.innerText || "").replace(/\s+/g, " ").trim();
+          if (txt.length > 2 && !uiWords.test(txt)) {
+            caption = txt;
+            break;
+          }
+        }
+        if (!caption) {
+          const dirNodes = card.querySelectorAll("span[dir='auto'], div[dir='auto']");
+          for (const n of dirNodes) {
+            if (n.closest("button, [role='button'], h1, h2, h3, h4")) continue;
+            const txt = (n.innerText || "").replace(/\s+/g, " ").trim();
+            if (
+              txt.length >= 6 &&
+              !uiWords.test(txt) &&
+              !/^\d+(?:[.,]\d+)?[KMB]?(?:\s+(?:views|likes|comments|shares|reactions))?$/i.test(txt)
+            ) {
+              caption = txt;
+              break;
+            }
+          }
+        }
+        const authorEl = card.querySelector("h2 a, h3 a, h4 a, strong a, a[role='link'] strong, h2, h3");
+        if (authorEl && authorEl.innerText) {
+          const aTxt = authorEl.innerText.replace(/\s+/g, " ").trim();
+          if (aTxt.length > 1 && !uiWords.test(aTxt)) {
+            author = aTxt;
+          }
+        }
+
+        if (caption && author && !caption.toLowerCase().includes(author.toLowerCase())) {
+          cardTitle = `${author} - ${caption}`;
+        } else if (caption) {
+          cardTitle = caption;
+        } else if (author) {
+          cardTitle = `${author} - Facebook Video`;
+        }
+      }
+
+      fallbackPostUrl = utils
+        ? utils.resolveVideoPageUrl("facebook", window.location.href, candidates)
+        : candidates.map(cleanSocialUrl).find(Boolean) || "";
+      if (!cardVideoId) {
+        cardVideoId = extractVideoIdFromUrl(fallbackPostUrl || window.location.href);
+      }
+    } else if (hostname.includes("tiktok.com")) {
+      const card = closestAcrossShadow(
+        element,
+        "[data-e2e='recommend-list-item-container'], [class*='DivItemContainer'], article"
+      );
+      if (!window.location.href.includes("/video/") && card) {
+        const anchor = card.querySelector("a[href*='/video/']");
+        if (anchor && anchor.href && isValidDownloadUrl(anchor.href)) {
+          fallbackPostUrl = anchor.href;
+        }
+      }
+      const descEl = (card || document).querySelector("[data-e2e='browse-video-desc'], [data-e2e='video-desc']");
+      const userEl = (card || document).querySelector("[data-e2e='browse-username'], [data-e2e='video-author-uniqueid']");
+      const desc = descEl?.innerText?.replace(/\s+/g, " ").trim() || "";
+      const user = userEl?.innerText?.replace(/\s+/g, " ").trim() || "";
+      if (user && desc) cardTitle = `${user} - ${desc}`;
+      else if (desc) cardTitle = desc;
+      else if (user) cardTitle = `${user} - TikTok Video`;
+    } else {
+      fallbackPostUrl = window.location.href;
     }
 
+    const resolvedUrl = isFb ? fallbackPostUrl : (fallbackPostUrl || window.location.href);
+    const hasResolvedPostUrl = isFb ? Boolean(fallbackPostUrl) : isResolvedVideoUrl(resolvedUrl, hostname);
+    const cleanHelper = (raw, fb) =>
+      utils
+        ? utils.cleanSocialTitle(raw, fb)
+        : String(raw || fb || "").trim();
+
+    const reactTitle = socialData && socialData.title ? cleanHelper(socialData.title, "") : "";
+    const domCardTitle = cardTitle ? cleanHelper(cardTitle, "") : "";
+    const docTitle = cleanHelper(document.title, "");
+    const genericFallback = isFb
+      ? cardVideoId
+        ? `Facebook Video ${cardVideoId}`
+        : "Facebook Video"
+      : hostname.includes("tiktok.com")
+      ? "TikTok Video"
+      : "Video";
+
+    const chosenTitle = reactTitle || domCardTitle || docTitle || genericFallback;
+
     return {
-      url: fallbackPostUrl || window.location.href,
-      postUrl: fallbackPostUrl || window.location.href,
-      title: cleanTitle || "Video",
+      url: resolvedUrl,
+      postUrl: resolvedUrl,
+      hasResolvedPostUrl,
+      videoId: cardVideoId,
+      socialData,
+      title: chosenTitle,
       videoEl: vid,
-      thumbnail: vid?.poster || "",
+      thumbnail: vid?.poster || (socialData && socialData.thumbnail) || "",
     };
   }
 
@@ -635,14 +877,24 @@
         currentTargetVideo ||
         document.querySelector("video");
 
-      const postUrl = findInstagramPostUrl(vid, element);
+      const socialData = requestSocialDataSync(vid);
+      const utils = getSocialUtils();
+      const domPostUrl = findInstagramPostUrl(vid, element);
+      const postUrl = utils
+        ? utils.resolveVideoPageUrl("instagram", window.location.href, [
+            socialData?.postUrl || "",
+            domPostUrl,
+          ])
+        : domPostUrl || (socialData && socialData.postUrl) || "";
+      const hasResolvedPostUrl = Boolean(postUrl);
+      const igShortcode = extractIgShortcodeFromUrl(postUrl);
 
       let author = "";
       let caption = "";
 
       const postContainer = vid
         ? vid.closest(
-            "article, div[role='dialog'], div[data-pressable-container='true'], main, section"
+            "article, div[role='dialog'], div[data-pressable-container='true']"
           )
         : element?.closest("article, div[role='dialog']");
 
@@ -653,7 +905,9 @@
         if (authorEl && authorEl.innerText) {
           author = authorEl.innerText.replace(/[\r\n\t]+/g, " ").trim();
         }
-
+      }
+      let cleanAuthor = author ? author.replace(/[\r\n\t]+/g, " ").trim() : "";
+      if (postContainer) {
         const captionNodes = postContainer.querySelectorAll(
           "h1, div._a9zs, span._aade, span._aaco, span[dir='auto'], div[dir='auto']"
         );
@@ -665,37 +919,48 @@
           )
             continue;
           const t = node.innerText?.trim();
-          if (t && t.length > 3) {
-            caption = t
-              .replace(/[\r\n\t]+/g, " ")
-              .replace(/\s*\.\.\.\s*more$/i, "")
-              .trim();
-            if (caption.length > 60) caption = caption.slice(0, 60).trim() + "...";
-            break;
+          if (!t || t.length <= 3) continue;
+          const tNorm = t.replace(/[\r\n\t]+/g, " ").replace(/\s*\.\.\.\s*more$/i, "").trim();
+          if (
+            cleanAuthor &&
+            (tNorm.toLowerCase() === cleanAuthor.toLowerCase() ||
+              tNorm.toLowerCase().startsWith(cleanAuthor.toLowerCase() + " •") ||
+              tNorm.toLowerCase().startsWith(cleanAuthor.toLowerCase() + " ·"))
+          ) {
+            continue;
           }
+          if (/^(original audio|audio|follow|following|verified|sponsored)$/i.test(tNorm)) continue;
+          caption = tNorm;
+          if (Array.from(caption).length > 65) {
+            caption = Array.from(caption).slice(0, 65).join("").trim() + "...";
+          }
+          break;
         }
       }
 
-      let cleanAuthor = author ? author.replace(/[\r\n\t]+/g, " ").trim() : "";
+      const cleanHelper = (raw, fb) =>
+        utils ? utils.cleanSocialTitle(raw, fb) : String(raw || fb || "").trim();
+
       let cleanCaption = caption ? caption.replace(/[\r\n\t]+/g, " ").trim() : "";
-      let postTitle = "";
-      if (cleanAuthor && cleanCaption) {
-        postTitle = `${cleanAuthor} - ${cleanCaption}`;
-      } else if (cleanAuthor) {
-        postTitle = `${cleanAuthor} - Instagram Video`;
+      let domTitle = "";
+      if (cleanAuthor && cleanCaption && cleanCaption.toLowerCase() !== cleanAuthor.toLowerCase()) {
+        domTitle = cleanCaption.toLowerCase().startsWith(cleanAuthor.toLowerCase())
+          ? cleanCaption
+          : `${cleanAuthor} - ${cleanCaption}`;
       } else if (cleanCaption) {
-        postTitle = cleanCaption;
-      } else {
-        postTitle =
-          document.title
-            .replace(/ • Instagram photos and videos$/, "")
-            .replace(/ \| Instagram$/, "")
-            .trim() || "Instagram Video";
+        domTitle = cleanCaption;
+      } else if (cleanAuthor) {
+        domTitle = igShortcode ? `${cleanAuthor} - Reel ${igShortcode}` : `${cleanAuthor} - Instagram Video`;
       }
-      postTitle = postTitle.replace(/[\\/:*?"<>|]/g, "_").trim();
-      if (!/\.[a-zA-Z0-9]{2,5}$/.test(postTitle)) {
-        postTitle = `${postTitle}.mp4`;
-      }
+
+      const reactTitle = socialData && socialData.title ? cleanHelper(socialData.title, "") : "";
+      const cleanedDomTitle = domTitle ? cleanHelper(domTitle, "") : "";
+      const docTitle = cleanHelper(document.title, "");
+      const postTitle =
+        reactTitle ||
+        cleanedDomTitle ||
+        docTitle ||
+        (igShortcode ? `Instagram Reel ${igShortcode}` : "Instagram Video");
 
       // Find poster thumbnail image
       let posterUrl = "";
@@ -711,10 +976,13 @@
       return {
         url: postUrl,
         pageUrl: postUrl,
-        title: postTitle,
         postUrl,
+        hasResolvedPostUrl,
+        videoId: igShortcode,
+        socialData,
+        title: `${postTitle}.mp4`,
         videoEl: vid,
-        thumbnail: posterUrl,
+        thumbnail: posterUrl || (socialData && socialData.thumbnail) || "",
       };
     }
 
@@ -905,6 +1173,15 @@
         const m = u.pathname.match(/^(\/(?:r|u|user)\/[^\/]+\/comments\/[^\/]+(?:\/[^\/]+)?)/i);
         if (m) return `https://www.reddit.com${m[1]}/`;
       }
+      const utils = getSocialUtils();
+      if (utils) {
+        if (host.includes("facebook.com") || host.includes("fb.watch")) {
+          return utils.canonicalFacebookVideoUrl(rawUrl);
+        }
+        if (host.includes("instagram.com")) {
+          return utils.canonicalInstagramVideoUrl(rawUrl);
+        }
+      }
     } catch {}
     return rawUrl;
   }
@@ -916,6 +1193,7 @@
 
   function fetchRealFormats(pageUrl) {
     const cacheKey = canonicalizePageUrl(pageUrl);
+    if (!cacheKey) return Promise.resolve(null);
     const hit = zrFormatsCache.get(cacheKey);
     if (hit && Date.now() - hit.t < 10 * 60 * 1000) return hit.promise;
     const promise = new Promise((resolve) => {
@@ -950,44 +1228,100 @@
         if (location.hostname.includes("reddit.com") && !/\/comments\//i.test(urlToFetch)) {
           return;
         }
+        if (
+          (location.hostname.includes("facebook.com") ||
+            location.hostname.includes("fb.watch") ||
+            location.hostname.includes("instagram.com")) &&
+          !isResolvedVideoUrl(urlToFetch, location.hostname)
+        ) {
+          return;
+        }
         fetchRealFormats(urlToFetch);
       }
     } catch (e) {}
   }
 
-  function buildRealFormatOptions(info, pageUrl, fallbackTitle, durStr) {
-    const streams = (info.videoStreams || []).filter((s) => s && s.height);
-    if (!streams.length) return [];
-    const title = (info.title || fallbackTitle || "Video").replace(/\.mp4$/i, "");
-    const cleanTitle = title.length > 55 ? title.slice(0, 55) + "..." : title;
+  function resolveStreamHeight(st, isPortraitDom) {
+    if (!st) return 0;
+    let h = Number(st.height) || 0;
+    // On vertical/portrait Reels (9:16), yt-dlp/media.rs puts the longer edge (1920/1280/854/640) in height
+    if (isPortraitDom && h > 0) {
+      if (h === 1920) h = 1080;
+      else if (h === 1280) h = 720;
+      else if (h === 854 || h === 848) h = 480;
+      else if (h === 640) h = 360;
+    }
+    if (!h) {
+      const lbl = `${st.formatNote || ""} ${st.label || ""}`;
+      const resM = lbl.match(/(\d{3,4})\s*x\s*(\d{3,4})/i);
+      if (resM) {
+        const a = parseInt(resM[1], 10);
+        const b = parseInt(resM[2], 10);
+        h = a > 0 && b > 0 ? Math.min(a, b) : a || b;
+      } else {
+        const pm = lbl.match(/\b(2160|1440|1080|720|540|480|360|240|144)p\b/i);
+        if (pm) h = parseInt(pm[1], 10);
+      }
+    }
+    return h;
+  }
+
+  function resolveRealTitleForFile(infoTitle, fallbackTitle, fallbackId) {
+    const utils = getSocialUtils();
+    const cleanHelper = (raw, fb) =>
+      utils ? utils.cleanSocialTitle(raw, fb) : String(raw || fb || "").trim();
+    const tInfo = cleanHelper(infoTitle, "");
+    const tFallback = cleanHelper(String(fallbackTitle || "").replace(/\.[a-z0-9]{2,5}$/i, ""), "");
+    const picked = tInfo || tFallback || (fallbackId ? `Video ${fallbackId}` : "Video");
+    return utils ? utils.sanitizeFilenameBase(picked) || "Video" : picked;
+  }
+
+  function buildRealFormatOptions(info, pageUrl, fallbackTitle, durStr, vid) {
+    const rawStreams = (info.videoStreams || []).filter((s) => s && s.vcodec !== "none");
+    if (!rawStreams.length) return [];
+
+    const isPortraitDom = Boolean(vid && vid.videoWidth > 0 && vid.videoHeight > vid.videoWidth);
+    const chosenTitle = resolveRealTitleForFile(info.title, fallbackTitle, extractVideoIdFromUrl(pageUrl));
+    const cleanTitle = Array.from(chosenTitle).length > 75
+      ? Array.from(chosenTitle).slice(0, 75).join("").replace(/[. ]+$/, "") + "..."
+      : chosenTitle;
     const shortTitle = getShortTitle(cleanTitle, 28);
     const dur = durStr || formatDurationForList(info.duration);
 
-    // One row per (height, fps, isPremium): prefer MP4, then largest stream, keeping Premium distinct
+    // One row per (resolvedHeight/label, fps, isPremium): prefer MP4, then largest stream
     const best = new Map();
     const score = (x) => (x.ext === "mp4" ? 1e13 : 0) + (x.filesize || 0);
-    streams.forEach((st) => {
+    rawStreams.forEach((st) => {
+      const rh = resolveStreamHeight(st, isPortraitDom);
       const fps = st.fps && st.fps > 30 ? st.fps : 30;
       const premSuffix = isStreamPremium(st) ? "_prem" : "";
-      const key = `${st.height}_${fps}${premSuffix}`;
+      const noteTag = rh ? String(rh) : String(st.formatNote || st.id || "hd");
+      const key = `${noteTag}_${fps}${premSuffix}`;
       const cur = best.get(key);
-      if (!cur || score(st) > score(cur)) best.set(key, st);
+      if (!cur || score(st) > score(cur)) best.set(key, { ...st, _resolvedHeight: rh });
     });
     const rows = Array.from(best.values()).sort(
       (a, b) =>
-        b.height - a.height ||
+        (b._resolvedHeight || 0) - (a._resolvedHeight || 0) ||
         (isStreamPremium(b) ? 1 : 0) - (isStreamPremium(a) ? 1 : 0) ||
         (b.fps || 0) - (a.fps || 0)
     );
 
+    const skipCookiesForRealFormats = !/^https?:\/\/([^/]+\.)?(youtube\.com|youtu\.be)\//i.test(pageUrl);
     const options = [];
     rows.forEach((st) => {
+      const h = st._resolvedHeight || 0;
       const prem = isStreamPremium(st);
-      const hd = prem
-        ? `${st.height}p Premium HD`
-        : st.height >= 720
-        ? `${st.height}p HD`
-        : `${st.height}p`;
+      const noteClean = String(st.formatNote || "").trim();
+      const hd = h
+        ? prem
+          ? `${h}p Premium HD`
+          : h >= 720
+          ? `${h}p HD`
+          : `${h}p`
+        : noteClean
+        ? noteClean.toUpperCase()
+        : String(st.id || "HD").toUpperCase();
       const fpsInfo = st.fps && st.fps > 30 ? ` ${st.fps}fps` : "";
       const sizeInfo = st.filesize ? `, ${formatBytes(st.filesize)}` : "";
       options.push({
@@ -995,12 +1329,13 @@
         fullLabel: `${cleanTitle}, MP4 file, ${dur}quality ${hd}${fpsInfo}${sizeInfo}`,
         shortTitle,
         formatDisplay: `${hd}${fpsInfo} • ${(st.ext || "mp4").toUpperCase()}${st.filesize ? " • " + formatBytes(st.filesize) : ""}`,
-        quality: prem ? `${st.height}p Premium` : `${st.height}p`,
+        quality: h ? (prem ? `${h}p Premium` : `${h}p`) : hd,
         isPremium: prem,
         formatId: st.id,
         url: pageUrl,
         container: "MP4",
-        filename: `${cleanTitle}.mp4`,
+        skipHeaderCookies: skipCookiesForRealFormats,
+        filename: `${chosenTitle}.mp4`,
       });
     });
 
@@ -1012,7 +1347,8 @@
       quality: "Audio",
       url: pageUrl,
       container: "MP3",
-      filename: `${cleanTitle}.mp3`,
+      skipHeaderCookies: skipCookiesForRealFormats,
+      filename: `${chosenTitle}.mp3`,
     });
 
     if (info.thumbnail && /^https?:/i.test(info.thumbnail)) {
@@ -1025,7 +1361,7 @@
         url: info.thumbnail,
         container: "JPG",
         isDirectFile: true,
-        filename: `${cleanTitle.slice(0, 45)}_thumbnail.jpg`,
+        filename: `${chosenTitle.slice(0, 45)}_thumbnail.jpg`,
       });
     }
     return options;
@@ -1163,10 +1499,14 @@
     const durStr = formatDurationHuman(durationSec);
 
     const options = [];
-
-    try {
-    // 0. Build base options immediately so the menu opens with zero lag
     const pageUrl = (function () {
+      const isFbOrIg =
+        hostname.includes("facebook.com") ||
+        hostname.includes("fb.watch") ||
+        hostname.includes("instagram.com");
+      if (isFbOrIg) {
+        return mediaTarget.hasResolvedPostUrl ? (mediaTarget.postUrl || mediaTarget.url || "") : "";
+      }
       let p = mediaTarget.postUrl || mediaTarget.url || window.location.href;
       if (/^(blob:|data:)/i.test(p)) p = window.location.href;
       if (hostname.includes("youtube.com") && !/[?&]v=/.test(p) && !p.includes("youtu.be/")) {
@@ -1174,6 +1514,9 @@
       }
       return p;
     })();
+
+    try {
+    // 0. Build base options immediately so the menu opens with zero lag
 
     // 1. YouTube - Query REAL available qualities from player API, subtitles, and thumbnail
     if (hostname.includes("youtube.com") || hostname.includes("youtu.be")) {
@@ -1417,72 +1760,87 @@
         });
       });
     } else {
-      // 4. Any other website (Facebook, TikTok, Twitter/X, Reddit, Vimeo, News & HTML5 video)
-      const cleanTitle = title.length > 50 ? title.slice(0, 50) + "..." : title;
-      const shortTitle = getShortTitle(cleanTitle, 28);
+      // 4. Facebook, Twitter/X, Reddit, TikTok, Vimeo & HTML5 videos — ONLY real verified streams & yt-dlp formats
+      const isFb = hostname.includes("facebook.com") || hostname.includes("fb.watch");
+      const socialData = mediaTarget.socialData || (isFb ? requestSocialDataSync(vid) : null);
       const isKnownMediaSite = ZR_FORMAT_HOSTS.test(hostname);
-      const cleanTargetUrl = isKnownMediaSite
-        ? pageUrl
-        : (directSrc || stripRangeParams(mediaTarget.url || window.location.href));
 
-      const vW = vid && vid.videoWidth ? vid.videoWidth : 0;
-      const vH = vid && vid.videoHeight ? vid.videoHeight : 0;
-      const maxDim = Math.max(vW, vH);
-      const realQuality = maxDim >= 1080 ? "1080p HD" : maxDim >= 720 ? "720p HD" : maxDim >= 480 ? "480p" : maxDim > 0 ? `${maxDim}p` : "HD";
-      const dimStr = vW > 0 && vH > 0 ? ` (${vW}x${vH})` : "";
+      // Build matched sniffed streams first so efg video_id can also recover Facebook watch URL if needed
+      const targetVideoId =
+        mediaTarget.videoId ||
+        socialData?.videoId ||
+        extractVideoIdFromUrl(mediaTarget.postUrl || "");
 
-      // Standard selectable resolutions (yt-dlp muxed video + audio) FIRST for social platforms
-      if (isKnownMediaSite) {
-        options.push({
-          label: `${cleanTitle}, Best Available Quality (MP4 Video + Audio)`,
-          fullLabel: `${title}, Best Available Quality (MP4 Video + Audio)`,
-          shortTitle,
-          quality: "Best",
-          formatDisplay: "Best • MP4",
-          url: cleanTargetUrl,
-          container: "MP4",
-          isDirectFile: false,
-          filename: `${cleanTitle}.mp4`,
-        });
+      const pageVideoCount = collectAllVideos().length;
+      const matchedSniffed = sniffedStreams.filter((st) => {
+        if (!st || st.isAudio) return false;
+        if (st.contentLength > 0 && st.contentLength < 50000) return false;
+        if (isFb && targetVideoId && st.videoId && st.videoId !== targetVideoId) return false;
+        if (hostname.includes("reddit.com") && !st.url.includes("redd.it")) return false;
+        if ((hostname.includes("twitter.com") || hostname.includes("x.com")) && !st.url.includes("twimg.com")) return false;
+        if (isFb && !targetVideoId && pageVideoCount > 1) {
+          const sBase = st.url.split("?")[0];
+          const matchDirect = directSrc && directSrc.split("?")[0] === sBase;
+          const matchHd = socialData?.hdUrl && socialData.hdUrl.split("?")[0] === sBase;
+          const matchSd = socialData?.sdUrl && socialData.sdUrl.split("?")[0] === sBase;
+          if (!matchDirect && !matchHd && !matchSd) return false;
+        }
+        return true;
+      });
+
+      let resolvedPostUrl = mediaTarget.hasResolvedPostUrl ? mediaTarget.postUrl : "";
+      if (isFb && !resolvedPostUrl) {
+        const efgVid = matchedSniffed.find((st) => st.videoId)?.videoId;
+        if (efgVid) {
+          resolvedPostUrl = `https://www.facebook.com/watch/?v=${efgVid}`;
+          mediaTarget.postUrl = resolvedPostUrl;
+          mediaTarget.url = resolvedPostUrl;
+          mediaTarget.hasResolvedPostUrl = true;
+          if (!mediaTarget.videoId) mediaTarget.videoId = efgVid;
+        }
       }
 
-      options.push({
-        label: `${cleanTitle}, Full HD 1080p MP4`,
-        fullLabel: `${title}, Full HD 1080p MP4`,
-        shortTitle,
-        quality: "1080p",
-        formatDisplay: "1080p • Full HD",
-        url: cleanTargetUrl,
-        container: "MP4",
-        isDirectFile: false,
-        filename: `${cleanTitle}.mp4`,
-      });
+      const cleanTitle = resolveRealTitleForFile(
+        socialData?.title,
+        title,
+        mediaTarget.videoId || targetVideoId
+      );
+      const shortTitle = getShortTitle(cleanTitle, 28);
+      const cleanTargetUrl = isKnownMediaSite
+        ? resolvedPostUrl
+        : (directSrc || stripRangeParams(mediaTarget.url || window.location.href));
 
-      options.push({
-        label: `${cleanTitle}, HD 720p MP4`,
-        fullLabel: `${title}, HD 720p MP4`,
-        shortTitle,
-        quality: "720p",
-        formatDisplay: "720p • HD",
-        url: cleanTargetUrl,
-        container: "MP4",
-        isDirectFile: false,
-        filename: `${cleanTitle}.mp4`,
-      });
+      // A. React-extracted progressive HD/SD streams on Facebook (contain both video + audio)
+      if (isFb && socialData) {
+        if (socialData.hdUrl) {
+          options.push({
+            label: `${cleanTitle}, HD Quality MP4 (Direct + Audio)`,
+            fullLabel: `${cleanTitle}, HD Quality MP4 (Direct Progressive Video + Audio)`,
+            shortTitle,
+            quality: "HD",
+            formatDisplay: "HD • MP4",
+            url: socialData.hdUrl,
+            container: "MP4",
+            isDirectFile: true,
+            filename: `${cleanTitle}.mp4`,
+          });
+        }
+        if (socialData.sdUrl && socialData.sdUrl !== socialData.hdUrl) {
+          options.push({
+            label: `${cleanTitle}, SD Quality MP4 (Direct + Audio)`,
+            fullLabel: `${cleanTitle}, SD Quality MP4 (Direct Progressive Video + Audio)`,
+            shortTitle,
+            quality: "SD",
+            formatDisplay: "SD • MP4",
+            url: socialData.sdUrl,
+            container: "MP4",
+            isDirectFile: true,
+            filename: `${cleanTitle}.mp4`,
+          });
+        }
+      }
 
-      options.push({
-        label: `${cleanTitle}, SD 480p MP4`,
-        fullLabel: `${title}, SD 480p MP4`,
-        shortTitle,
-        quality: "480p",
-        formatDisplay: "480p • SD",
-        url: cleanTargetUrl,
-        container: "MP4",
-        isDirectFile: false,
-        filename: `${cleanTitle}.mp4`,
-      });
-
-      // Player streamHint fallback (e.g. Reddit shreddit-player HLS URL if post URL unavailable)
+      // B. Player streamHint fallback (e.g. Reddit shreddit-player HLS URL if post URL unavailable)
       if (mediaTarget.streamHint && isValidDownloadUrl(mediaTarget.streamHint)) {
         const hintIsPlaylist = /\.(m3u8|mpd)(\?|$)/i.test(mediaTarget.streamHint);
         options.push({
@@ -1497,17 +1855,12 @@
         });
       }
 
-      // Add sniffed media streams from background webRequest
+      // C. Matched sniffed media streams (skip unmerged video-only DASH on FB when we have postUrl for yt-dlp)
       const seen = new Set();
-      sniffedStreams.forEach((st) => {
-        if (st.isAudio) return;
-        if (st.contentLength > 0 && st.contentLength < 50000) return;
+      matchedSniffed.forEach((st) => {
         const sUrl = stripRangeParams(st.url);
-        // Skip video-only DASH fragments on Reddit when we have the post URL
         if (/v\.redd\.it\/.*\/DASH_/i.test(sUrl) && /\/comments\//i.test(cleanTargetUrl)) return;
-        // On Twitter/Reddit feeds, avoid listing unrelated streams from other posts once post URL is resolved
-        if (hostname.includes("reddit.com") && !sUrl.includes("redd.it")) return;
-        if ((hostname.includes("twitter.com") || hostname.includes("x.com")) && !sUrl.includes("twimg.com")) return;
+        if (isFb && st.isDashVideoOnly && resolvedPostUrl) return;
 
         const isPlaylist =
           /\.m3u8(\?|$)/i.test(sUrl) ||
@@ -1520,12 +1873,13 @@
 
         const detailsList = [bitStr, st.sizeFormatted].filter(Boolean);
         const detailStr = detailsList.length > 0 ? `, ${detailsList.join(", ")}` : "";
+        const dashSuffix = st.isDashVideoOnly ? " (Video Only)" : "";
 
         options.push({
-          label: `${cleanTitle}, ${isPlaylist ? "HLS Stream" : "MP4 file"}, ${durStr}quality ${st.quality}${detailStr}`,
+          label: `${cleanTitle}, ${isPlaylist ? "HLS Stream" : "MP4 file"}, ${durStr}quality ${st.quality}${detailStr}${dashSuffix}`,
           shortTitle,
           quality: st.quality || "HD",
-          formatDisplay: `${st.quality || 'HD'} • ${isPlaylist ? "HLS/MP4" : "MP4"}${st.sizeFormatted ? ' (' + st.sizeFormatted + ')' : ''}`,
+          formatDisplay: `${st.quality || "HD"} • ${isPlaylist ? "HLS/MP4" : st.isDashVideoOnly ? "Video Only" : "MP4"}${st.sizeFormatted ? " (" + st.sizeFormatted + ")" : ""}`,
           url: sUrl,
           container: "MP4",
           isDirectFile: !isPlaylist,
@@ -1533,8 +1887,13 @@
         });
       });
 
-      // Direct playing video (only if real HTTP media file, not blob: or playlist)
-      if (directSrc && !/\.(m3u8|mpd)(\?|$)/i.test(directSrc)) {
+      // D. Non-social HTML5 direct playing <video src="...">
+      if (!isKnownMediaSite && directSrc && !/\.(m3u8|mpd)(\?|$)/i.test(directSrc)) {
+        const vW = vid && vid.videoWidth ? vid.videoWidth : 0;
+        const vH = vid && vid.videoHeight ? vid.videoHeight : 0;
+        const minDim = vW > 0 && vH > 0 ? Math.min(vW, vH) : Math.max(vW, vH);
+        const realQuality = minDim >= 1080 ? "1080p HD" : minDim >= 720 ? "720p HD" : minDim >= 480 ? "480p" : minDim > 0 ? `${minDim}p` : "Direct";
+        const dimStr = vW > 0 && vH > 0 ? ` (${vW}x${vH})` : "";
         options.push({
           label: `${cleanTitle}, Playing Video${dimStr} (Direct File)`,
           shortTitle,
@@ -1547,42 +1906,56 @@
         });
       }
 
-      // Audio only option
-      options.push({
-        label: `${cleanTitle}, MP3 Audio (Highest Quality)`,
-        shortTitle,
-        quality: "Audio",
-        formatDisplay: "MP3 Audio",
-        url: cleanTargetUrl,
-        container: "MP3",
-        isDirectFile: false,
-        filename: `${cleanTitle}.mp3`,
-      });
+      // E. Audio & Cover thumbnail when we have a resolved target URL
+      if (cleanTargetUrl) {
+        options.push({
+          label: `${cleanTitle}, MP3 Audio (Highest Quality)`,
+          shortTitle,
+          quality: "Audio",
+          formatDisplay: "MP3 Audio",
+          url: cleanTargetUrl,
+          container: "MP3",
+          isDirectFile: false,
+          filename: `${cleanTitle}.mp3`,
+        });
+      }
 
-      // Cover thumbnail if present
       const poster = mediaTarget.thumbnail || (vid && vid.poster);
       if (poster && isValidDownloadUrl(poster)) {
         options.push({
           label: `${cleanTitle}, Thumbnail Cover Image (JPG)`,
           shortTitle,
-          quality: "Thumbnail",
           formatDisplay: "Cover JPG",
+          quality: "Thumbnail",
           url: poster,
           container: "JPG",
           isDirectFile: true,
           filename: `${cleanTitle.slice(0, 45)}_cover.jpg`,
         });
       }
+
+      if (!options.some((o) => !o.isInfoOnly && o.container !== "JPG")) {
+        options.push({
+          label: cleanTargetUrl
+            ? `${cleanTitle}, Checking available formats for this video…`
+            : "Play video or open its post/reel to detect available video formats",
+          shortTitle: cleanTargetUrl ? "Checking real formats…" : "Play video or open post",
+          formatDisplay: cleanTargetUrl ? "Inspecting…" : "No video URL yet",
+          isInfoOnly: true,
+          url: cleanTargetUrl || "",
+        });
+      }
     }
     } catch (err) {
-      console.warn("ZR: error building formats, falling back to standard list:", err);
+      console.warn("ZR: error building formats:", err);
       if (options.length === 0) {
-        options.push(
-          { label: "1080p HD (MP4)", quality: "1080p", formatDisplay: "1080p • MP4", url: window.location.href, container: "MP4" },
-          { label: "720p HD (MP4)", quality: "720p", formatDisplay: "720p • MP4", url: window.location.href, container: "MP4" },
-          { label: "480p (MP4)", quality: "480p", formatDisplay: "480p • MP4", url: window.location.href, container: "MP4" },
-          { label: "MP3 Audio (Highest Quality)", quality: "Audio", formatDisplay: "MP3 Audio", url: window.location.href, container: "MP3" }
-        );
+        options.push({
+          label: "Could not read video formats on this page",
+          shortTitle: "Format inspection unavailable",
+          formatDisplay: "Retry",
+          isInfoOnly: true,
+          url: "",
+        });
       }
     }
 
@@ -1646,17 +2019,29 @@
       });
       header.addEventListener("click", (e) => {
         e.stopPropagation();
+        const firstReal = optionsToRender.find((o) => o && !o.isInfoOnly && o.url);
+        if (!firstReal) {
+          showToast(
+            "ZR Downloader",
+            "Open the video post or wait a moment for formats to finish loading.",
+            "info"
+          );
+          return;
+        }
         hideDropdown();
         const isLowSpace = Boolean(cachedLowDiskSpace);
         const payload = {
           action: "SEND_TO_ZR",
-          url: stripRangeParams(optionsToRender[0]?.url || mediaTarget.url),
-          filename: mediaTarget.title,
-          quality: "Best",
+          url: stripRangeParams(firstReal.url),
+          filename: firstReal.filename || mediaTarget.title,
+          quality: firstReal.quality || "Best",
+          formatId: firstReal.formatId || "",
           autoStart: true,
+          container: firstReal.container || "MP4",
           lowDiskSpace: isLowSpace,
-          referrer: window.location.href,
-          isDirectFile: Boolean(optionsToRender[0]?.isDirectFile),
+          referrer: mediaTarget.postUrl || window.location.href,
+          isDirectFile: Boolean(firstReal.isDirectFile),
+          skipHeaderCookies: Boolean(firstReal.skipHeaderCookies),
         };
         const handleResponse = (resp) => {
           if (resp && resp.success) {
@@ -1756,6 +2141,10 @@
         item.addEventListener("click", (e) => {
           e.stopPropagation();
           e.preventDefault();
+          if (opt.isInfoOnly || !opt.url) {
+            showToast("ZR Downloader", opt.label || "No downloadable format detected yet.", "info");
+            return;
+          }
           hideDropdown();
           if (activeGrabberButton) {
             activeGrabberButton.style.display = "none";
@@ -1770,8 +2159,9 @@
             autoStart: true,
             container:
               opt.container || (opt.quality === "Audio" ? "MP3" : "MP4"),
-            referrer: window.location.href,
+            referrer: mediaTarget.postUrl || window.location.href,
             isDirectFile: Boolean(opt.isDirectFile),
+            skipHeaderCookies: Boolean(opt.skipHeaderCookies),
             lowDiskSpace: isLowSpace,
           };
           const handleResponse = (resp) => {
@@ -1830,10 +2220,21 @@
       activeDropdown = dropdown;
     };
 
-    renderDropdownPanel(options, false);
+    const isNonYtFormatHost =
+      ZR_FORMAT_HOSTS.test(hostname) &&
+      !hostname.includes("youtube.com") &&
+      !hostname.includes("youtu.be") &&
+      !hostname.includes("kick.com");
+
+    const canFetchReal =
+      ZR_FORMAT_HOSTS.test(hostname) &&
+      isResolvedVideoUrl(pageUrl, hostname) &&
+      (!hostname.includes("youtube.com") || /\/watch|\/shorts/i.test(pageUrl));
+
+    renderDropdownPanel(options, isNonYtFormatHost && canFetchReal);
 
     // Asynchronously fetch exact formats from yt-dlp backend in the background to refine sizes and streams
-    if (ZR_FORMAT_HOSTS.test(hostname)) {
+    if (canFetchReal) {
       fetchRealFormats(pageUrl)
         .then((lateInfo) => {
           if (!stillOpen()) return;
@@ -1842,14 +2243,44 @@
               lateInfo,
               pageUrl,
               title,
-              durStr
+              durStr,
+              vid
             );
             if (lateBuilt.length) {
               renderDropdownPanel(lateBuilt, false);
+              return;
             }
           }
+          // Non-YT fallback if yt-dlp could not inspect (e.g. login-gated reel without desktop cookies)
+          if (isNonYtFormatHost) {
+            const cleanFallback = options.filter((o) => !o.isInfoOnly);
+            if (cleanFallback.length === 0) {
+              const chosenName = resolveRealTitleForFile(
+                mediaTarget.socialData?.title,
+                title,
+                mediaTarget.videoId
+              );
+              cleanFallback.push({
+                label: `${chosenName}, Best Available Quality (Download with Browser Cookies)`,
+                fullLabel: `${chosenName}, Best Available Quality (MP4 via Browser Session Cookies)`,
+                shortTitle: getShortTitle(chosenName, 28),
+                quality: "Best",
+                formatDisplay: "Best • MP4",
+                url: pageUrl,
+                container: "MP4",
+                isDirectFile: false,
+                filename: `${chosenName}.mp4`,
+              });
+            }
+            renderDropdownPanel(cleanFallback, false);
+          }
         })
-        .catch(() => {});
+        .catch(() => {
+          if (stillOpen() && isNonYtFormatHost) {
+            const cleanFallback = options.filter((o) => !o.isInfoOnly);
+            if (cleanFallback.length > 0) renderDropdownPanel(cleanFallback, false);
+          }
+        });
     }
   }
 

@@ -266,7 +266,7 @@ if (chrome.webRequest && chrome.webRequest.onHeadersReceived) {
           }
           const streams = tabMediaStreams.get(tabId);
 
-          const isAudio =
+          let isAudio =
             contentType.startsWith("audio/") ||
             urlLower.includes("mime=audio") ||
             urlLower.includes("&audio=1") ||
@@ -275,35 +275,65 @@ if (chrome.webRequest && chrome.webRequest.onHeadersReceived) {
           let quality = "";
           let bitrateKbps = 0;
           let durationS = 0;
+          let videoId = "";
+          let isDashVideoOnly = false;
 
-          // Decode Instagram/Facebook efg metadata parameter if present
+          // Decode Instagram/Facebook efg metadata parameter if present (handles standard & URL-safe base64)
           try {
             const parsed = new URL(cleanUrl);
             const efg = parsed.searchParams.get("efg");
             if (efg) {
-              const meta = JSON.parse(atob(efg));
+              let b64 = efg.replace(/-/g, "+").replace(/_/g, "/");
+              while (b64.length % 4) b64 += "=";
+              const meta = JSON.parse(atob(b64));
               if (meta.bitrate) {
                 bitrateKbps = Math.round(meta.bitrate / 1000);
               }
               if (meta.duration_s) {
                 durationS = meta.duration_s;
               }
-              if (meta.vencode_tag) {
-                const tag = meta.vencode_tag.toLowerCase();
-                const m = tag.match(/(\d+)p/);
-                if (m) {
-                  const h = parseInt(m[1], 10);
-                  quality = h >= 720 ? `${h}p HD` : `${h}p`;
-                } else if (tag.includes("1080") || tag.includes("1920")) quality = "1080p HD";
-                else if (tag.includes("720") || tag.includes("1280")) quality = "720p HD";
-                else if (tag.includes("480")) quality = "480p";
-                else if (tag.includes("360")) quality = "360p";
+              if (meta.video_id || meta.xpv_asset_id || meta.asset_id) {
+                videoId = String(meta.video_id || meta.xpv_asset_id || meta.asset_id);
+              }
+              const tagLower = String(meta.vencode_tag || "").toLowerCase();
+              const efgMime = String(meta.mime_type || "").toLowerCase();
+              if (
+                efgMime.startsWith("audio/") ||
+                tagLower.includes("audio") ||
+                tagLower.includes("heaac") ||
+                tagLower.includes("aac") ||
+                tagLower.includes("opus") ||
+                tagLower.includes("mp4a")
+              ) {
+                isAudio = true;
+              } else {
+                if (tagLower.includes("dash") || tagLower.includes("video_only")) {
+                  isDashVideoOnly = true;
+                }
+                if (tagLower) {
+                  const m = tagLower.match(/(\d{3,4})p/);
+                  if (m) {
+                    const h = parseInt(m[1], 10);
+                    quality = h >= 720 ? `${h}p HD` : `${h}p`;
+                  } else if (tagLower.includes("2160") || tagLower.includes("4k")) quality = "2160p HD";
+                  else if (tagLower.includes("1440") || tagLower.includes("2k")) quality = "1440p HD";
+                  else if (tagLower.includes("1080") || tagLower.includes("1920")) quality = "1080p HD";
+                  else if (tagLower.includes("720") || tagLower.includes("1280")) quality = "720p HD";
+                  else if (tagLower.includes("540")) quality = "540p";
+                  else if (tagLower.includes("480")) quality = "480p";
+                  else if (tagLower.includes("360")) quality = "360p";
+                  else if (tagLower.includes("240")) quality = "240p";
+                  else if (tagLower.includes("sd")) quality = "SD";
+                  else if (tagLower.includes("hd")) quality = "HD";
+                }
               }
             }
           } catch (e) {}
 
-          // Fallback quality based on bitrate
-          if (!quality && bitrateKbps > 0) {
+          // Fallback quality based on bitrate (never label audio as 360p)
+          if (isAudio) {
+            quality = "Audio Only";
+          } else if (!quality && bitrateKbps > 0) {
             if (bitrateKbps >= 1500) quality = "1080p HD";
             else if (bitrateKbps >= 600) quality = "720p HD";
             else if (bitrateKbps >= 350) quality = "480p";
@@ -335,6 +365,9 @@ if (chrome.webRequest && chrome.webRequest.onHeadersReceived) {
             }
             if (!existing.quality && quality) existing.quality = quality;
             if (!existing.bitrate && bitrateKbps) existing.bitrate = bitrateKbps;
+            if (!existing.duration && durationS) existing.duration = durationS;
+            if (!existing.videoId && videoId) existing.videoId = videoId;
+            if (isDashVideoOnly) existing.isDashVideoOnly = true;
           } else {
             // Skip tiny sub-100KB fragments if not a playlist or audio
             if (effectiveLength > 0 && effectiveLength < 100000 && !urlLower.includes(".m3u8") && !isAudio && details.url !== cleanUrl) {
@@ -349,6 +382,8 @@ if (chrome.webRequest && chrome.webRequest.onHeadersReceived) {
               quality: quality || (isAudio ? "Audio Only" : "HD Video"),
               bitrate: bitrateKbps,
               duration: durationS,
+              videoId,
+              isDashVideoOnly,
               isAudio,
               timestamp: Date.now(),
             };
@@ -710,17 +745,49 @@ function canonicalizeFormatUrl(rawUrl) {
       const m = u.pathname.match(/^(\/(?:r|u|user)\/[^\/]+\/comments\/[^\/]+(?:\/[^\/]+)?)/i);
       if (m) return `https://www.reddit.com${m[1]}/`;
     }
+    if (host === "fb.watch" || host.endsWith(".fb.watch")) {
+      const p = u.pathname.replace(/\/+$/, "");
+      return p.length > 1 ? `${u.origin}${p}/` : "";
+    }
+    if (host.includes("facebook.com")) {
+      const path = u.pathname.replace(/\/+$/, "") || "/";
+      const hasId = Boolean(u.searchParams.get("v") || u.searchParams.get("story_fbid"));
+      const okPath =
+        /^\/(?:reel|reels|videos|watch|video\.php|share\/(?:v|r)|groups\/[^/]+\/(?:permalink|posts)|[^/]+\/(?:videos|posts))(?:\/|$)/i.test(path) ||
+        /^\/story\.php$/i.test(path);
+      if (!okPath) return "";
+      if (/^\/(?:watch|video\.php|story\.php)$/i.test(path) && !hasId) return "";
+      const kept = new URLSearchParams();
+      for (const k of ["v", "story_fbid", "id"]) {
+        const val = u.searchParams.get(k);
+        if (val) kept.set(k, val);
+      }
+      const q = kept.toString();
+      return `${u.origin}${path}${q ? `?${q}` : ""}`;
+    }
+    if (host.includes("instagram.com")) {
+      const parts = u.pathname.split("/").filter(Boolean);
+      if (parts.length >= 2 && /^(?:reel|reels|p|tv)$/i.test(parts[0])) {
+        return `${u.origin}/${parts[0].toLowerCase()}/${parts[1]}/`;
+      }
+      if (parts.length >= 3 && parts[0].toLowerCase() === "stories") {
+        return `${u.origin}/stories/${parts[1]}/${parts[2]}/`;
+      }
+      return "";
+    }
   } catch {}
   return rawUrl;
 }
 function getRealFormats(url) {
   if (!url) return Promise.resolve(null);
   const key = canonicalizeFormatUrl(url);
+  if (!key) return Promise.resolve(null);
   const hit = formatsCache.get(key);
   if (hit && Date.now() - hit.t < 10 * 60 * 1000) return hit.promise;
   const promise = (async () => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15000);
+    const isYtUrl = /youtube\.com|youtu\.be/i.test(key);
+    const timer = setTimeout(() => controller.abort(), isYtUrl ? 15000 : 45000);
     try {
       let config = await getBridgeConfig();
       if (!config.token) {
@@ -787,7 +854,7 @@ function launchProtocolUrl(protocolUrl) {
   } catch (e) {}
 }
 
-async function sendUrlToZr(mediaUrl, tabId, customFilename, quality, autoStart = false, isTorrent = false, referrer = "", container = "", isDirectFile = false, lowDiskSpace = false, formatId = "") {
+async function sendUrlToZr(mediaUrl, tabId, customFilename, quality, autoStart = false, isTorrent = false, referrer = "", container = "", isDirectFile = false, lowDiskSpace = false, formatId = "", skipHeaderCookies = false) {
   let cleanUrl = normalizeMediaUrl((mediaUrl || "").trim());
   if (!cleanUrl) return { success: false, reason: "error", message: "Missing URL" };
 
@@ -802,11 +869,12 @@ async function sendUrlToZr(mediaUrl, tabId, customFilename, quality, autoStart =
     } catch {}
   }
 
-  // Resolve Instagram reel/post page URL if direct video-only CDN URL was intercepted
+  // Only resolve Instagram/Facebook CDN URL back to page permalink when NOT downloading an explicit direct stream
   if (
-    cleanUrl.includes("cdninstagram.com") ||
-    cleanUrl.includes("fbcdn.net") ||
-    (cleanUrl.includes("instagram.com") && cleanUrl.includes(".mp4"))
+    !isDirectFile &&
+    (cleanUrl.includes("cdninstagram.com") ||
+      cleanUrl.includes("fbcdn.net") ||
+      (cleanUrl.includes("instagram.com") && cleanUrl.includes(".mp4")))
   ) {
     if (referrer && (referrer.includes("/reel/") || referrer.includes("/p/"))) {
       cleanUrl = referrer;
@@ -819,6 +887,21 @@ async function sendUrlToZr(mediaUrl, tabId, customFilename, quality, autoStart =
       } catch {}
     }
   }
+
+  // Never forward bare Facebook/Instagram homepage or noscript root URLs to yt-dlp
+  try {
+    const uCheck = new URL(cleanUrl);
+    const hCheck = uCheck.hostname.toLowerCase();
+    if ((hCheck.includes("facebook.com") || hCheck.includes("instagram.com")) && !isDirectFile) {
+      if (!canonicalizeFormatUrl(cleanUrl)) {
+        return {
+          success: false,
+          reason: "error",
+          message: "Could not identify specific video link (open video post/reel first).",
+        };
+      }
+    }
+  } catch {}
 
   // Resolve Kick channel page URL or referrer if raw stream.kick.com URL was intercepted
   if (cleanUrl.includes("stream.kick.com") && effectiveTabId) {
@@ -846,8 +929,15 @@ async function sendUrlToZr(mediaUrl, tabId, customFilename, quality, autoStart =
     } catch {}
   }
 
-  const cookies = await getCookiesHeader(cleanUrl);
-  const userAgent = navigator.userAgent || "";
+  const isIgPage = /^https?:\/\/([^/]+\.)?instagram\.com\//i.test(cleanUrl);
+  const isYtPage = /^https?:\/\/([^/]+\.)?(youtube\.com|youtu\.be)\//i.test(cleanUrl);
+  // Avoid passing browser Cookie headers to yt-dlp on Instagram (causes HTTP 401 Unauthorized)
+  // or when yt-dlp /formats already succeeded unauthenticated (avoids Deprecated Feature warning).
+  const shouldOmitHeaderCookies = !isDirectFile && (isIgPage || (Boolean(skipHeaderCookies) && !isYtPage));
+  const cookies = shouldOmitHeaderCookies
+    ? ""
+    : (await getCookiesHeader(cleanUrl)) || (referrer ? await getCookiesHeader(referrer) : "");
+  const userAgent = shouldOmitHeaderCookies ? "" : (navigator.userAgent || "");
 
   const payload = {
     url: cleanUrl,
@@ -922,7 +1012,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       request.container || "",
       Boolean(request.isDirectFile),
       Boolean(request.lowDiskSpace),
-      request.formatId || ""
+      request.formatId || "",
+      Boolean(request.skipHeaderCookies)
     ).then((res) => sendResponse(res));
     return true;
   }

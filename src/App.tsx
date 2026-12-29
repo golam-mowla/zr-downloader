@@ -17,7 +17,7 @@ import { DownloadTableView } from "./components/DownloadTableView";
 import { DownloadItemCard } from "./components/DownloadItemCard";
 import { AddDownloadModal, DirectDownloadExtras } from "./components/AddDownloadModal";
 import { PreferencesModal } from "./components/PreferencesModal";
-import { AppUpdateBanner, useAppUpdate } from "./components/AppUpdatePanel";
+import { AppUpdateBanner, AppUpdatePromptModal, useAppUpdate } from "./components/AppUpdatePanel";
 import { HelpModal } from "./components/HelpModal";
 import { DownloadStatusDialog } from "./components/DownloadStatusDialog";
 import { TorrentDetailsDrawer } from "./components/TorrentDetailsDrawer";
@@ -2201,6 +2201,9 @@ export const App: React.FC = () => {
           setHelpFocusedTaskId(null);
         }}
       />
+
+      {/* Startup Update Available Modal (LSD-style) */}
+      <AppUpdatePromptModal update={appUpdate} />
 
       {/* Delete Task Confirmation Dialog */}
       {deleteConfirmTask && (

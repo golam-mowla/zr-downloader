@@ -6545,6 +6545,8 @@ fn pick_update_asset(assets: &[serde_json::Value]) -> Option<(String, String, u6
                 100
             } else if low.ends_with(".exe") {
                 80
+            } else if low.ends_with(".msi") {
+                60
             } else {
                 0
             }
@@ -6843,7 +6845,8 @@ pub async fn install_app_update(_app: AppHandle, download_url: String) -> Result
 
         #[cfg(target_os = "windows")]
         {
-            let installer_path = temp_dir.join("ZR-Downloader-Setup.exe");
+            let ext = update_file_ext(&download_url, "exe");
+            let installer_path = temp_dir.join(format!("ZR-Downloader-Setup.{}", ext));
             let installer_str = installer_path.to_string_lossy().to_string();
 
             // Try curl.exe first
@@ -6873,7 +6876,16 @@ pub async fn install_app_update(_app: AppHandle, download_url: String) -> Result
             }
 
             // Launch installer in background
-            let _ = Command::new(&installer_path).spawn();
+            if installer_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("msi"))
+                .unwrap_or(false)
+            {
+                let _ = Command::new("msiexec").args(["/i", &installer_str]).spawn();
+            } else {
+                let _ = Command::new(&installer_path).spawn();
+            }
 
             // Exit current application after slight delay to prevent file locks
             std::thread::sleep(std::time::Duration::from_millis(1000));
